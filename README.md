@@ -1,2 +1,6 @@
-# Padaria
-Gestão padaria
+# Padaria Santo Antonio
+Aplicação Flask + SQLite. Python 3.11+. Instale `pip install -r requirements.txt`. Configure ADMIN_PASSWORD (senha forte), SECRET_KEY (segredo aleatório persistente) e DB_PATH (opcional). Execute `python app.py` e abra http://localhost:8000. No Windows PowerShell use `$env:ADMIN_PASSWORD="sua-senha"` e `$env:SECRET_KEY="seu-segredo"`.
+
+Render: Web Service Python, build `pip install -r requirements.txt`, start `gunicorn app:app`. Configure ADMIN_PASSWORD e SECRET_KEY nas variáveis de ambiente. Para persistência no Render, use disco persistente (plano compatível) montado em /var/data e DB_PATH=/var/data/padaria.db. Sem disco, dados podem desaparecer em reinícios/deploys. Não use múltiplas instâncias com SQLite. Faça backups consistentes com a API SQLite backup. Não publique dados reais antes de revisar segurança, backups e permissões.
+
+PDV interno, cadastros, histórico, rascunhos NF-e modelo 55 e prévia imprimível sem valor fiscal. Não há integração SEFAZ, cálculo tributário, XML autorizado, NFC-e ou armazenamento de A1. A integração futura exige validar tributação com contador, credenciamento, ambiente de homologação e certificado protegido no servidor. Não compartilhe certificado ou senha no repositório.
