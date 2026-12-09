@@ -1,5 +1,4 @@
 import os, json, hmac, sqlite3, time, threading, secrets
-import fiscal
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
@@ -105,7 +104,7 @@ def login():
 def logout(): session.clear(); return jsonify(ok=True)
 
 @app.get('/api/session')
-def status(): return jsonify(role=session['role'],database='postgres' if URL else 'sqlite',version='3.0')
+def status(): return jsonify(role=session['role'],database='postgres' if URL else 'sqlite',version='4.0')
 
 PAYMENTS={'Pix','Dinheiro','Cartão de crédito','Cartão de débito','A prazo'}
 
@@ -127,7 +126,7 @@ def clean_fields(d):
 @app.route('/api/<kind>',methods=['GET','POST'])
 def records(kind):
     if kind not in KINDS: return err('Inválido',404)
-    if session['role']=='operator' and (kind not in {'clientes','produtos','vendas'} or request.method=='POST' and kind!='vendas'): return err('Acesso restrito',403)
+    if session['role']=='operator' and (kind not in {'clientes','produtos','vendas','notas','config'} or request.method=='POST' and kind not in {'clientes','vendas','notas'}): return err('Acesso restrito',403)
     with db() as c:
         if request.method=='GET': return jsonify([unpack(r) for r in run(c,f'SELECT * FROM {TABLE} WHERE kind=? ORDER BY id DESC',(kind,))])
         d=body()
@@ -136,6 +135,8 @@ def records(kind):
         try:
             if kind in ('vendas','notas'):
                 items=d['items']
+                obs=d.get('observacao','')
+                if not isinstance(obs,str) or len(obs)>1000: raise ValueError()
                 if not isinstance(items,list) or not 1<=len(items)<=500: raise ValueError()
                 if d.get('payment') not in PAYMENTS: raise ValueError()
                 result=[]; total=Decimal(0)
@@ -146,7 +147,8 @@ def records(kind):
                     subtotal=(q*price).quantize(Decimal('.01'),rounding=ROUND_HALF_UP); total+=subtotal
                     result.append(dict(productId=pid,qty=str(q),name=p['nome'],price=str(price),subtotal=str(subtotal),**{k:p.get(k,'') for k in ('ncm','cfop','csosn','cest','origem','unidade','pis','cofins','codigo','gtin')}))
                 client=d.get('clientId') or ''
-                d=dict(items=result,clientId=str(client),payment=d['payment'],total=str(total),date=datetime.now(timezone.utc).isoformat(),status='Rascunho' if kind=='notas' else 'Registrada')
+                d=dict(items=result,clientId=str(client),payment=d['payment'],total=str(total),date=datetime.now(timezone.utc).isoformat(),status='Pendente de emissão' if kind=='notas' else 'Registrada')
+                if kind=='notas': d.update(observacao=obs.strip(),manual_status='pendente',solicitado_por=session['role'])
                 if client: d['cliente']=lookup(c,'clientes',client)
                 elif kind=='notas': raise ValueError()
             else:
@@ -209,74 +211,37 @@ def restore():
         if URL and ids: c.execute("SELECT setval(pg_get_serial_sequence('padaria_private.records','id'), %s)",(max(ids),))
     return jsonify(ok=True,count=len(rows))
 
-# Fiscal routes are admin-only and cannot address production.
-@app.get('/api/fiscal/status')
-def fiscal_status():
+# Manual queue only: no external fiscal API or transmission.
+@app.post('/api/notas/<int:id>/situacao')
+def note_status(id):
     if session['role']!='admin': return err('Acesso restrito',403)
-    return jsonify(configured=bool(os.getenv('FOCUS_NFE_TOKEN_HOMOLOG','').strip()),environment='homologacao')
-
-def fiscal_row(c,id,locked=False):
-    if locked and not URL: c.execute('BEGIN IMMEDIATE')
-    r=run(c,f"SELECT data FROM {TABLE} WHERE kind='notas' AND id=?"+(' FOR UPDATE' if locked and URL else ''),(id,)).fetchone()
-    return json.loads(r['data']) if r else None
-
-def save_note(c,id,n):
-    run(c,f"UPDATE {TABLE} SET data=? WHERE kind='notas' AND id=?",(json.dumps(n,ensure_ascii=False),id))
-
-@app.post('/api/fiscal/<int:id>/<action>')
-def fiscal_action(id,action):
-    if session['role']!='admin': return err('Acesso restrito',403)
-    if action not in ('emitir','consultar'): return err('Operação inválida',404)
-    if not os.getenv('FOCUS_NFE_TOKEN_HOMOLOG','').strip(): return err('Configure FOCUS_NFE_TOKEN_HOMOLOG no Render',503)
-    try:
-        with db() as c:
-            n=fiscal_row(c,id,True)
-            if n is None: return err('Nota não encontrada',404)
-            f=n.get('fiscal')
-            if action=='emitir':
-                if f: return err('Já existe referência de envio. Use Consultar.',409)
-                if not (body() or {}).get('confirmado') is True: return err('Confirme o teste')
-                r=run(c,f"SELECT data FROM {TABLE} WHERE kind='config' ORDER BY id DESC LIMIT 1").fetchone()
-                if not r: return err('Cadastre dados fiscais do emitente')
-                payload=fiscal.payload(n,json.loads(r['data']))
-                f=dict(ref='padaria-hom-'+secrets.token_hex(16),environment='homologacao',payload=payload,estado='envio_iniciado')
-                n['fiscal']=f; n['status']='Envio iniciado (homologação)'; save_note(c,id,n)
-            elif not f: return err('Nota ainda não enviada',409)
-            ref=f['ref']
-        # The reference is committed before any network request. No automatic resend.
-        result=fiscal.request_focus('POST','/v2/nfe?ref='+ref,payload) if action=='emitir' else fiscal.request_focus('GET','/v2/nfe/'+ref)
-        if not isinstance(result,dict): raise fiscal.FiscalError('Resposta inesperada. Consulte a referência.')
-        with db() as c:
-            n=fiscal_row(c,id,True); f=n['fiscal']
-            status=result.get('status')
-            allowed={'autorizado','processando_autorizacao','erro_autorizacao','cancelado','denegado'}
-            # A transient lookup must not overwrite a known authorization.
-            if status in allowed and (f.get('estado') not in ('autorizado','cancelado','denegado') or status=='cancelado'):
-                f['estado']=status; f['resposta']=result
-                n['status']=status+' (homologação)'
-            elif f.get('estado') not in ('autorizado','cancelado','denegado'):
-                f['ultima_resposta']=result
-                if status not in allowed: n['status']='Verificar retorno (homologação)'
-            save_note(c,id,n)
-        return jsonify(estado=f['estado'],resposta=result)
-    except fiscal.FiscalError as e: return err(str(e),422)
-    except (ValueError,KeyError,TypeError,InvalidOperation): return err('Confira os dados fiscais do rascunho e dos cadastros',422)
-
-@app.get('/api/fiscal/<int:id>/arquivo/<kind>')
-def fiscal_file(id,kind):
-    if session['role']!='admin': return err('Acesso restrito',403)
-    if kind not in ('xml','danfe'): return err('Arquivo inválido',404)
-    with db() as c: n=fiscal_row(c,id)
-    f=(n or {}).get('fiscal',{})
-    if f.get('estado')!='autorizado': return err('Documento ainda não autorizado',409)
-    key='caminho_xml_nota_fiscal' if kind=='xml' else 'caminho_danfe'
-    try:
-        path=fiscal.document_path(f.get('resposta',{}).get(key))
-        raw=fiscal.request_focus('GET',path,document=True)
-        if kind=='danfe' and not raw.startswith(b'%PDF'): raise fiscal.FiscalError('Resposta não é PDF')
-        if kind=='xml' and not raw.lstrip().startswith(b'<'): raise fiscal.FiscalError('Resposta não é XML')
-        return send_file(BytesIO(raw),mimetype='application/pdf' if kind=='danfe' else 'application/xml',as_attachment=True,download_name=f'nfe-homologacao-{id}.'+('pdf' if kind=='danfe' else 'xml'))
-    except fiscal.FiscalError as e: return err(str(e),422)
+    d=body() or {}; action=d.get('action')
+    if action not in ('concluir','reabrir','cancelar'): return err('Operação inválida')
+    with db() as c:
+        if not URL: c.execute('BEGIN IMMEDIATE')
+        r=run(c,f"SELECT data FROM {TABLE} WHERE kind='notas' AND id=?"+(' FOR UPDATE' if URL else ''),(id,)).fetchone()
+        if not r: return err('Solicitação não encontrada',404)
+        n=json.loads(r['data']); old=n.get('manual_status','pendente')
+        if action=='reabrir':
+            if old!='cancelada': return err('Somente solicitações canceladas podem ser reabertas.',409)
+            n.update(manual_status='pendente',status='Pendente de emissão')
+        elif action=='cancelar':
+            if old!='pendente': return err('Somente solicitações pendentes podem ser canceladas.',409)
+            n.update(manual_status='cancelada',status='Solicitação cancelada')
+        else:
+            if old!='pendente': return err('Solicitação não está pendente.',409)
+            numero=str(d.get('numero','')).strip(); serie=str(d.get('serie','')).strip(); chave=str(d.get('chave','')).strip()
+            if not numero.isascii() or not numero.isdigit() or not 1<=int(numero)<=999999999 or len(numero)>9 or not serie.isascii() or not serie.isdigit() or not 0<=int(serie)<=999 or len(serie)>3: return err('Informe número e série da NF-e emitida.')
+            if chave and (len(chave)!=44 or not chave.isascii() or not chave.isdigit()): return err('A chave deve conter 44 dígitos.')
+            # Serialize completions to avoid recording one NF-e twice.
+            if URL: c.execute('SELECT pg_advisory_xact_lock(4015501)')
+            for other in run(c,f"SELECT id,data FROM {TABLE} WHERE kind='notas' AND id<>?",(id,)):
+                o=json.loads(other['data']); f=o.get('emissao_manual',{})
+                if o.get('manual_status')=='concluida' and ((f.get('numero')==str(int(numero)) and f.get('serie')==str(int(serie))) or (chave and f.get('chave')==chave)): return err('NF-e já registrada em outra solicitação.',409)
+            n.update(manual_status='concluida',status='Emissão informada',emissao_manual=dict(numero=str(int(numero)),serie=str(int(serie)),chave=chave,registrado_em=datetime.now(timezone.utc).isoformat()))
+        n.setdefault('historico_manual',[]).append(dict(action=action,date=datetime.now(timezone.utc).isoformat(),role='admin'))
+        run(c,f"UPDATE {TABLE} SET data=? WHERE kind='notas' AND id=?",(json.dumps(n,ensure_ascii=False),id))
+    return jsonify(ok=True)
 
 @app.errorhandler(413)
 def too_big(e): return err('Arquivo excede 16 MB',413)
