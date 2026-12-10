@@ -1,4 +1,23 @@
-# Padaria Santo Antonio — V8.6 | Exportação fiscal manual (produção opcional)
+# Padaria Santo Antonio — V8.8 | NF-e e NFC-e para WLG
+
+## V8.8 — exportação manual modelo 55
+- Visual da V8.7 e cadastros criptografados preservados. Nenhuma nota é transmitida automaticamente.
+- Em Configurações, informe série e próximo número de NF-e 55 separadamente da NFC-e 65, no ambiente correto. Confira a WLG; não utilize uma série/número ocupado. WLG_AMBIENTE determina o ambiente do exportador.
+- Em Clientes, complete CPF/CNPJ, endereço, município e código IBGE, indicador de IE e consumidor final (1 apenas se verdadeiro). Homologação exige cliente fictício marcado como teste. Produção bloqueia esse cadastro de teste.
+- Em Solicitações de NF-e, selecione o destinatário e os produtos efetivamente vendidos, com quantidades, unidades, preços e forma de pagamento reais; crie a solicitação e clique em Exportar NF-e 55 para WLG. Se corrigir dados dos produtos ou clientes depois de criar uma solicitação ainda não exportada, cancele o pedido interno e recrie-o com os dados certos; registros são snapshots. Nunca duplique uma nota já enviada.
+- Escopo do modelo 55: venda interna PR, consumidor final, CRT 1, dinheiro/Pix, sem opção pelo regime regular IBS/CBS. Suporta pares 5101/102, 5102/102 e 5405/500 para ST anterior, CST PIS/COFINS 04/06/07/08/09/99 sem destaque quando efetivamente aplicáveis e confirmados. CEST obrigatório no cenário ST. Não calcula tributos retidos, FCP, créditos nem tributos aproximados; se exigidos na operação, complete com orientação do contador no emissor e não use o JSON sem a revisão necessária. Operações de revenda pelo destinatário, interestaduais, a prazo, cartão e demais casos não são suportados nesta versão. Nenhum código ou quantidade foi inventado/preenchido automaticamente.
+- Abra o JSON no Swagger WLG, POST /api/v1/nfe, somente após validar todos os campos, autorização de uso, credenciamento, numeração e homologação. Salve operationId e XML/DANFE autorizados fora do Render. Depois registre a emissão autorizada na solicitação usando a mesma série/número e a chave oficial; o registro é manual, não verifica a SEFAZ. Não reenvie sem conferir WLG. Testes são registros separados e nunca convertidos para produção.
+- Guardar a numeração permanentemente fora do Render gratuito é indispensável. Emissão de produção não foi testada; não é garantia de autorização fiscal. Testes locais: 20 unitários de regras/exportação/importação, sintaxe Python/JS; Flask não disponível no ambiente. Sem deploy, sem emissão real.
+
+## Histórico da versão anterior
+
+## V8.7 — atualização exclusivamente visual
+- Novo layout responsivo inspirado na referência aprovada: marca ilustrativa, banner de padaria, menu com ícones, atalhos e painel de resumo com valores calculados dos registros existentes, sem números fictícios.
+- Backend Python, banco, importação, regras fiscais, integração WLG, permissões e código de impressão térmica da V8.6 mantidos. A exportação fiscal continua manual.
+- Inclua a pasta `static/` e `templates/index.html` no GitHub. Para aplicar exclusivamente a alteração visual sobre a V8.6, esses são os únicos arquivos operacionais alterados/adicionados.
+- Testes V8.7: sintaxe Python/JS, 13 testes unitários sem Flask, teste Chromium com dados e API simulados (painel, navegação, carrinho, conclusão, histórico e cupom; desktop/mobile). Teste integrado Flask indisponível neste ambiente; nenhum deploy ou envio à WLG realizado.
+
+As instruções abaixo referem-se ao fluxo anterior de NFC-e; o escopo da V8.8 está descrito acima.
 
 ## Atualização
 1. No site atual, aba Backup > Baixar backup JSON. Guarde em local protegido; contém dados de clientes e vendas. Não envie ao GitHub.

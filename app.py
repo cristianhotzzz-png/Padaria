@@ -103,7 +103,7 @@ def login():
 def logout(): session.clear(); return jsonify(ok=True)
 
 @app.get('/api/session')
-def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='8.6-exportacao',wlg_ambiente=os.getenv('WLG_AMBIENTE','2'))
+def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='8.8-nfe-nfce',wlg_ambiente=os.getenv('WLG_AMBIENTE','2'))
 
 PAYMENTS={'Pix','Dinheiro','Cartão de crédito','Cartão de débito','A prazo'}
 
@@ -168,7 +168,7 @@ def records(kind):
                 if kind=='produtos': d['preco']=str(decimal(d['preco']).quantize(Decimal('.01'),rounding=ROUND_HALF_UP))
         except (ValueError, KeyError, TypeError, InvalidOperation, OverflowError): return err('Confira os campos, cliente, produtos e quantidades')
         if kind=='config':
-            for sk,nk in [('serie','proximo_numero'),('serie_producao','proximo_numero_producao')]:
+            for sk,nk in [fiscal_export.numbering_keys(a,m) for a in (1,2) for m in (55,65)]:
                 serie=str(d.get(sk,'')).strip(); numero=str(d.get(nk,'')).strip()
                 if serie and (not serie.isascii() or not serie.isdigit() or len(serie)>3 or not 1<=int(serie)<=889): return err('Série fiscal inválida. Utilize uma série disponível de 1 a 889.')
                 if numero and (not numero.isascii() or not numero.isdigit() or len(numero)>9 or not 1<=int(numero)<=999999999): return err('Próximo número fiscal inválido.')
@@ -247,6 +247,7 @@ def note_status(id):
         r=run(c,f"SELECT data FROM {TABLE} WHERE kind='notas' AND id=?",(id,)).fetchone()
         if not r: return err('Solicitação não encontrada',404)
         n=json.loads(r['data']); old=n.get('manual_status','pendente')
+        if action in ('cancelar','reabrir') and n.get('exportacao_wlg'):return err('Solicitação com JSON reservado: confira o documento na WLG antes de qualquer cancelamento.',409)
         if action=='reabrir':
             if old!='cancelada': return err('Somente solicitações canceladas podem ser reabertas.',409)
             n.update(manual_status='pendente',status='Pendente de emissão')
@@ -258,6 +259,8 @@ def note_status(id):
             numero=str(d.get('numero','')).strip(); serie=str(d.get('serie','')).strip(); chave=str(d.get('chave','')).strip()
             if not numero.isascii() or not numero.isdigit() or not 1<=int(numero)<=999999999 or len(numero)>9 or not serie.isascii() or not serie.isdigit() or not 0<=int(serie)<=999 or len(serie)>3: return err('Informe número e série da NF-e emitida.')
             if chave and (len(chave)!=44 or not chave.isascii() or not chave.isdigit()): return err('A chave deve conter 44 dígitos.')
+            reserved=n.get('exportacao_wlg') or {}
+            if reserved and (reserved.get('ambiente')!=1 or str(reserved.get('numero'))!=str(int(numero)) or str(reserved.get('serie'))!=str(int(serie)) or not chave):return err('Confira o XML autorizado em produção e informe a mesma numeração reservada e chave oficial.',409)
             # Serialize completions to avoid recording one NF-e twice.
             for other in run(c,f"SELECT id,data FROM {TABLE} WHERE kind='notas' AND id<>?",(id,)):
                 o=json.loads(other['data']); f=o.get('emissao_manual',{})
@@ -320,7 +323,10 @@ def export_xml(kind,id):
     except (ValueError,KeyError,TypeError):return err('Registro não encontrado ou inválido',404)
 
 @app.post('/api/exportacao/<int:id>/wlg')
-def export_wlg(id):
+@app.post('/api/exportacao/<kind>/<int:id>/wlg')
+def export_wlg(id,kind='vendas'):
+    if kind not in ('vendas','notas'):return err('Tipo inválido',404)
+    modelo=55 if kind=='notas' else 65
     if session['role']!='admin':return err('Acesso restrito',403)
     raw_env=os.getenv('WLG_AMBIENTE','2')
     if raw_env not in ('1','2'):return err('WLG_AMBIENTE deve ser 1 (produção) ou 2 (homologação).',403)
@@ -330,28 +336,32 @@ def export_wlg(id):
     try:
         with db() as c:
             c.execute('BEGIN IMMEDIATE')
-            sale=lookup(c,'vendas',id)
+            sale=lookup(c,kind,id)
+            if kind=='notas' and sale.get('manual_status')!='pendente':return err('Somente solicitações pendentes podem ser exportadas.',409)
             if sale.get('wlg'):return err('Já há tentativa de emissão nesta venda. Consulte a WLG; não exporte para novo envio.',409)
             if sale.get('exportacao_wlg'):
                 payload=sale['exportacao_wlg']['payload']
-                if payload.get('tipoAmbiente')!=ambiente:return err('Esta venda já tem exportação reservada em outro ambiente. Não converta ou reenvie a venda.',409)
+                if payload.get('tipoAmbiente')!=ambiente or payload.get('ide',{}).get('modelo')!=modelo:return err('Esta venda já tem exportação reservada em outro ambiente. Não converta ou reenvie a venda.',409)
                 if str(payload['ide']['serie'])!=str(d.get('serie')) or str(payload['ide']['numero'])!=str(d.get('numero')):return err('A numeração exibida mudou. Abra novamente a exportação.',409)
             else:
                 row=c.execute("SELECT id,data FROM records WHERE kind='config' ORDER BY id DESC LIMIT 1").fetchone()
                 if not row:return err('Salve a configuração fiscal antes de exportar.')
                 config=fiscal_export.company_defaults(json.loads(row['data']))
-                serie,numero=fiscal_export.numbering(config,ambiente)
+                serie,numero=fiscal_export.numbering(config,ambiente,modelo)
                 if str(serie)!=str(d.get('serie')) or str(numero)!=str(d.get('numero')):return err('A numeração exibida mudou. Abra novamente a exportação e confira na WLG.',409)
-                for rec in c.execute("SELECT data FROM records WHERE kind='vendas'"):
+                for rec in c.execute("SELECT data FROM records WHERE kind=?",(kind,)):
                     other=json.loads(rec['data'])
+                    if modelo==55 and ambiente==1 and other.get('manual_status')=='concluida':
+                        f=other.get('emissao_manual') or {}
+                        if str(f.get('serie'))==str(serie) and str(f.get('numero'))==str(numero):return err('Numeração já registrada em NF-e manual. Confira a WLG.',409)
                     for f in (other.get('wlg') or {},other.get('exportacao_wlg') or {}):
                         if str(f.get('ambiente',(f.get('payload') or {}).get('tipoAmbiente',2)))==str(ambiente) and str(f.get('serie'))==str(serie) and str(f.get('numero'))==str(numero):return err('Numeração já reservada neste banco. Confira a WLG.',409)
-                payload=wlg.build(sale,config,serie,numero,os.getenv('WLG_EMPRESA_ID'),ambiente)
-                sale['exportacao_wlg']=dict(ambiente=ambiente,serie=serie,numero=numero,payload=payload,status='EXPORTADO — NÃO TRANSMITIDO PELO SISTEMA')
+                payload=wlg.build(sale,config,serie,numero,os.getenv('WLG_EMPRESA_ID'),ambiente,modelo)
+                sale['exportacao_wlg']=dict(ambiente=ambiente,modelo=modelo,serie=serie,numero=numero,payload=payload,status='EXPORTADO — NÃO TRANSMITIDO PELO SISTEMA')
                 c.execute('UPDATE records SET data=? WHERE id=?',(json.dumps(sale,ensure_ascii=False),id))
-                config['proximo_numero_producao' if ambiente==1 else 'proximo_numero']=str(numero+1) if numero<999999999 else ''
+                config[fiscal_export.numbering_keys(ambiente,modelo)[1]]=str(numero+1) if numero<999999999 else ''
                 c.execute('UPDATE records SET data=? WHERE id=?',(json.dumps(config,ensure_ascii=False),row['id']))
-        return send_file(BytesIO(json.dumps(payload,ensure_ascii=False,indent=2).encode()),mimetype='application/json',as_attachment=True,download_name=f'WLG-{"PRODUCAO" if ambiente==1 else "HOMOLOGACAO"}-{id}.json')
+        return send_file(BytesIO(json.dumps(payload,ensure_ascii=False,indent=2).encode()),mimetype='application/json',as_attachment=True,download_name=f'WLG-{modelo}-{"PRODUCAO" if ambiente==1 else "HOMOLOGACAO"}-{id}.json')
     except wlg.FiscalError as e:return err(str(e))
     except (ValueError,KeyError,TypeError):return err('Confira os dados da venda e da numeração.')
 
