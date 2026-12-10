@@ -50,3 +50,6 @@ Antes do deploy, faça backup completo. Suba todos os arquivos do ZIP, incluindo
 
 ## V8.2
 Corrige referência a variáveis inexistentes na renderização do carrinho. Mantém a mesma chave CADASTROS_SEED_KEY e demais configurações.
+
+## V8.3 — emissão de teste sem janelas repetitivas
+Faça backup antes do deploy. Mantenha as variáveis existentes e a chave dos cadastros. Em Configurações, salve a série exclusiva de homologação e o próximo número disponível, conferidos no portal WLG. No Histórico, clique Emitir NFC-e teste: a tela mostra ambos os valores e exige confirmação de disponibilidade antes de transmitir. O próximo número avança junto da reserva local em transação SQLite; falhas de envio não são repetidas automaticamente. Confira o portal após qualquer resultado incerto e antes de cada envio, especialmente após reiniciar ou restaurar backup, pois o Render gratuito não garante persistência. Não use em produção. Para o primeiro teste, use venda fictícia sem nome/CPF/cliente e produto com tributação validada pelo contador. Nenhuma trava fiscal anterior foi removida.

@@ -102,7 +102,7 @@ def login():
 def logout(): session.clear(); return jsonify(ok=True)
 
 @app.get('/api/session')
-def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='8.2-homologacao')
+def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='8.3-homologacao')
 
 PAYMENTS={'Pix','Dinheiro','Cartão de crédito','Cartão de débito','A prazo'}
 
@@ -163,7 +163,12 @@ def records(kind):
                 clean_fields(d)
                 if kind=='produtos': d['preco']=str(decimal(d['preco']).quantize(Decimal('.01'),rounding=ROUND_HALF_UP))
         except (ValueError, KeyError, TypeError, InvalidOperation, OverflowError): return err('Confira os campos, cliente, produtos e quantidades')
-        if kind=='config': run(c,f'DELETE FROM {TABLE} WHERE kind=?',(kind,))
+        if kind=='config':
+            serie=str(d.get('serie','')).strip(); numero=str(d.get('proximo_numero','')).strip()
+            if serie and (not serie.isascii() or not serie.isdigit() or not 1<=int(serie)<=999): return err('Série de homologação inválida.')
+            if numero and (not numero.isascii() or not numero.isdigit() or not 1<=int(numero)<=999999999): return err('Próximo número de homologação inválido.')
+            d['serie']=str(int(serie)) if serie else ''; d['proximo_numero']=str(int(numero)) if numero else ''
+            run(c,f'DELETE FROM {TABLE} WHERE kind=?',(kind,))
         r=run(c,f'INSERT INTO {TABLE}(kind,data) VALUES(?,?) RETURNING id',(kind,json.dumps(d,ensure_ascii=False))).fetchone()
         return jsonify(id=r['id'],**d)
 
@@ -288,8 +293,10 @@ def wlg_emit(id):
     if os.getenv('WLG_AMBIENTE','2')!='2': return err('Somente homologação permitida',403)
     d=body() or {}
     try:
+        if d.get('confirmado') is not True: return err('Confirme a série e o próximo número no portal WLG antes de transmitir.')
+        if not str(d.get('serie','')).isascii() or not str(d.get('serie','')).isdigit() or not str(d.get('numero','')).isascii() or not str(d.get('numero','')).isdigit(): return err('Série e número devem ser inteiros positivos.')
         serie=int(d['serie']); numero=int(d['numero'])
-        if not 1<=serie<=999 or not 1<=numero<=999999999: raise ValueError()
+        if not 1<=serie<=999 or not 1<=numero<=999999999: return err('Série ou número fora do intervalo permitido.')
         with db() as c:
             c.execute('BEGIN IMMEDIATE')
             sale=lookup(c,'vendas',id)
@@ -297,19 +304,26 @@ def wlg_emit(id):
             for row in c.execute("SELECT data FROM records WHERE kind='vendas'"):
                 f=json.loads(row['data']).get('wlg',{})
                 if f.get('serie')==serie and f.get('numero')==numero: return err('Numeração já utilizada neste banco',409)
-            row=c.execute("SELECT data FROM records WHERE kind='config' ORDER BY id DESC LIMIT 1").fetchone()
-            payload=wlg.build(sale,json.loads(row['data']) if row else {},serie,numero,os.getenv('WLG_EMPRESA_ID'))
+            row=c.execute("SELECT id,data FROM records WHERE kind='config' ORDER BY id DESC LIMIT 1").fetchone()
+            config=json.loads(row['data']) if row else {}
+            if str(config.get('serie',''))!=str(serie) or str(config.get('proximo_numero',''))!=str(numero): return err('Numeração mudou ou não está configurada. Confira a WLG e salve a série e o próximo número em Configurações.',409)
+            payload=wlg.build(sale,config,serie,numero,os.getenv('WLG_EMPRESA_ID'))
             # Verify auth before reservation; GET only, no fiscal side effects.
             wlg.get_token()
             sale['wlg']=dict(status='ENVIO_INICIADO',serie=serie,numero=numero,ambiente=2)
             c.execute("UPDATE records SET data=? WHERE id=?",(json.dumps(sale,ensure_ascii=False),id))
+            config['proximo_numero']=str(numero+1) if numero<999999999 else ''
+            c.execute("UPDATE records SET data=? WHERE id=?",(json.dumps(config,ensure_ascii=False),row['id']))
         try:
             result=wlg.request('/nfe','POST',payload)
             op=str(result.get('operationId',''))
             import uuid
             uuid.UUID(op)
-        except (wlg.FiscalError,ValueError,AttributeError):
-            return err('Resultado incerto. Confira a numeração no portal WLG antes de qualquer nova emissão.',502)
+        except (wlg.FiscalError,ValueError,AttributeError) as e:
+            msg=str(e) if isinstance(e,wlg.FiscalError) else 'Resposta sem identificador de operação válido.'
+            with db() as c:
+                c.execute('BEGIN IMMEDIATE'); sale=lookup(c,'vendas',id); sale['wlg'].update(status='RESULTADO_INCERTO',mensagem=msg); c.execute('UPDATE records SET data=? WHERE id=?',(json.dumps(sale,ensure_ascii=False),id))
+            return err(msg+' Resultado incerto: confira o portal WLG antes de nova emissão.',502)
         with db() as c:
             c.execute('BEGIN IMMEDIATE'); sale=lookup(c,'vendas',id); sale['wlg'].update(operationId=op,status='PROCESSANDO'); c.execute('UPDATE records SET data=? WHERE id=?',(json.dumps(sale,ensure_ascii=False),id))
         return jsonify(ok=True,**sale['wlg'])
