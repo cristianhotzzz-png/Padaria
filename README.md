@@ -1,19 +1,24 @@
-# Padaria Santo Antonio — V5.0 SQLite
+# Padaria Santo Antonio — V6.0 SQLite
 
-PDV, cadastros e solicitações internas de NF-e (emissão externa manual). Não depende de Supabase, PostgreSQL, pooler ou Focus NFe. Não transmite documentos fiscais e não gera DANFE oficial.
+## Atualização segura
+1. Se a V5 estiver funcionando, entre como administrador e baixe um backup JSON na aba Backup antes de qualquer deploy. Não apague o banco antigo.
+2. Publique somente os arquivos deste ZIP de código no repositório. O JSON `Importacao_Cadastros_Padaria_V6.json`, entregue separadamente, contém dados pessoais e NÃO deve ser enviado ao GitHub, nem mesmo a um repositório privado como procedimento de implantação.
+3. Render: Python, Build Command `pip install -r requirements.txt`, Start Command `gunicorn --workers 1 --threads 4 --timeout 60 app:app`.
+4. Mantenha `ADMIN_PASSWORD` (mínimo 8 caracteres; use senha forte nova), `OPERATOR_PASSWORD` opcional e diferente. Não precisa DATABASE_URL, SECRET_KEY, certificado A1 ou token Focus.
+5. Para uso comercial no Render, configure disco persistente montado em `/var/data` e `DB_PATH=/var/data/padaria.db`. Sem disco persistente o banco pode ser perdido em novos deploys ou reinicializações; o modo gratuito é somente para teste. Se estiver migrando de outro caminho de banco, restaure o backup V5 no novo banco vazio antes de importar os cadastros.
+6. Acesse o site como administrador, aba Backup > Importar cadastros do sistema antigo. Selecione o JSON separado, clique Conferir arquivo e revise conflitos. Clique Importar cadastros. Baixe um novo backup após a operação.
+7. Confira os produtos, valores, clientes e fornecedores; realize uma venda de teste e solicitação interna de NF-e. Teste novamente após reinicialização planejada apenas quando houver backup e disco persistente confirmado.
 
-## Atualizar no Render
-1. Preserve o banco antigo. Se tiver backup JSON da V4, guarde-o. Se o site antigo não abrir, use `exportar-banco-anterior.sql` no SQL Editor do projeto antigo para obter o conteúdo de um backup compatível; copie somente o valor JSON da célula e salve em um arquivo .json. Não exclua o Supabase. Sem esse backup, a V5 inicia com um banco SQLite vazio.
-2. Extraia o ZIP e substitua app.py, requirements.txt, templates/index.html e README.md no GitHub. Não publique bancos de dados, backups, senhas ou certificados no repositório.
-3. No Render > Environment, mantenha ADMIN_PASSWORD (8+ caracteres, preferencialmente 16+ aleatórios) e, opcionalmente, OPERATOR_PASSWORD (diferente, 8+ caracteres). Troque as senhas anteriormente expostas. Remova DATABASE_URL, FOCUS_NFE_TOKEN_HOMOLOG e SECRET_KEY, se presentes. A sessão usa chave aleatória interna e expira quando o processo reinicia; mantenha um único worker. Sem OPERATOR_PASSWORD, só existe acesso de administrador.
-4. Build Command: `pip install -r requirements.txt`
-5. Start Command: `gunicorn --workers 1 --threads 4 --timeout 60 app:app`
-6. Para testes no plano gratuito, remova DB_PATH (arquivo padaria.db no diretório do servidor). O Render pode apagar o arquivo ao reiniciar, suspender ou publicar. Não use com dados reais nessa configuração.
-7. Para uso comercial, selecione um plano pago, adicione um disco persistente montado em `/var/data`, e defina DB_PATH como `/var/data/padaria.db`. O custo é informado no painel antes da contratação. Configure isso antes de restaurar o backup.
-8. Publique o commit atualizado. Abra o site, confirme V5.0 SQLite na tela de login, entre como administrador e restaure o backup em um banco vazio (aba Backup). A restauração não sobrescreve registros existentes. Verifique os cadastros e solicitações, teste o PDV e exporte um novo backup. Em um disco persistente, teste também um reinício e confira os registros.
+## Conversão dos dados
+- 312 produtos de origem, 311 ativos importáveis, um inativo excluído. 41 clientes e 4 fornecedores, excluído o cadastro genérico CONSUMIDOR que figurava nos dois grupos.
+- Preços da tabela ativa GERAL, filial 1. Um produto tem divergência de preço no cadastro principal: SONHO DE GOIABADA PQ (R$ 1,00 no cadastro, R$ 2,00 em GERAL); foi usado R$ 2,00 e mantido o preço original em metadados.
+- Códigos internos e códigos de barras originais preservados. GTIN só preenchido se passou na verificação de comprimento e dígito de controle; não confirma a atribuição fiscal do GTIN.
+- NCM divergente entre as duas fontes foi deixado em branco, com ambos os valores preservados. CFOP e CSOSN não foram inferidos. CST PIS/COFINS zero ou ausente não foi interpretado como código válido. CEST e origem são históricos, todos os produtos requerem conferência fiscal.
+- Clientes com mesmo CNPJ e endereços distintos foram preservados como registros de origem distintos. Documentos vazios continuam vazios. Nenhum dado tributário foi inventado.
+- Importação não sobrescreve registros existentes: semelhanças por código/barras/nome+unidade para produtos, documento ou nome quando documento falta para pessoas, são listadas para conferência. Reimportação da mesma origem/ID não cria duplicatas. IDs internos novos não reaproveitam IDs antigos.
+- Sem importação de vendas, notas antigas, estoque ou credenciais: não estavam no ZIP exportado.
+- NF-e oficial continua externa. A solicitação impressa não tem valor fiscal. Os dados fiscais devem ser validados com contador e os prazos de emissão respeitados.
 
-## Operação
-Funcionárias entram com OPERATOR_PASSWORD (quando configurada), registram vendas, cadastram clientes e solicitam NF-e. Administrador entra com ADMIN_PASSWORD, gerencia cadastros, fila, backups e registra número/série/chave da NF-e depois de emiti-la no emissor externo autorizado. Impressões do sistema não têm valor fiscal; a solicitação não substitui a emissão no momento legalmente exigido. Consulte o contador sobre tributação e procedimento fiscal. A solicitação de nota não cria uma venda no PDV automaticamente.
-
-## Execução local
-Python 3.10+ com SQLite 3.35+; instale requirements.txt, defina ADMIN_PASSWORD e opcionalmente OPERATOR_PASSWORD, execute `python app.py`. Abra http://localhost:8000. Use um único processo. Para testes do aplicativo execute `python -m unittest -v test_manual.py`.
+## Verificação
+`python test_import.py` testa importação, prévia, conflito, reimportação e atomicidade. `python test_manual.py` é o teste anterior de fluxo manual (requer Flask).
+A sintaxe Python/JS e o importador SQLite foram verificados no ambiente de desenvolvimento. O servidor completo depende de Flask e ainda deve ser testado no Render/local.

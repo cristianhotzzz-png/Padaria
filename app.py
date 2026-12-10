@@ -1,4 +1,5 @@
 import os, json, hmac, sqlite3, time, threading, secrets
+import legacy_import
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
@@ -95,7 +96,7 @@ def login():
 def logout(): session.clear(); return jsonify(ok=True)
 
 @app.get('/api/session')
-def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='5.0')
+def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='6.0')
 
 PAYMENTS={'Pix','Dinheiro','Cartão de crédito','Cartão de débito','A prazo'}
 
@@ -123,6 +124,7 @@ def records(kind):
         d=body()
         if d is None: return err('Dados inválidos')
         d.pop('id',None)
+        d.pop('legacy_source',None); d.pop('legacy_id',None)
         try:
             if kind in ('vendas','notas'):
                 items=d['items']
@@ -160,10 +162,17 @@ def edit(kind,id):
             d=body()
             if d is None: return err('Dados inválidos')
             d.pop('id',None)
+            d.pop('legacy_source',None); d.pop('legacy_id',None)
             try:
                 clean_fields(d)
                 if kind=='produtos': d['preco']=str(decimal(d['preco']).quantize(Decimal('.01'),rounding=ROUND_HALF_UP))
             except (ValueError, KeyError, TypeError, InvalidOperation): return err('Confira os campos')
+            old=run(c,f'SELECT data FROM {TABLE} WHERE kind=? AND id=?',(kind,id)).fetchone()
+            if old:
+                previous=json.loads(old['data'])
+                if previous.get('legacy_source')=='COMPANY':
+                    d=dict(previous,**d)
+                    d['legacy_source']=previous['legacy_source']; d['legacy_id']=previous['legacy_id']
             r=run(c,f'UPDATE {TABLE} SET data=? WHERE kind=? AND id=?',(json.dumps(d,ensure_ascii=False),kind,id))
         if r.rowcount==0: return err('Cadastro não encontrado',404)
     return jsonify(ok=True)
@@ -230,6 +239,20 @@ def note_status(id):
         n.setdefault('historico_manual',[]).append(dict(action=action,date=datetime.now(timezone.utc).isoformat(),role='admin'))
         run(c,f"UPDATE {TABLE} SET data=? WHERE kind='notas' AND id=?",(json.dumps(n,ensure_ascii=False),id))
     return jsonify(ok=True)
+
+
+@app.post('/api/importar-cadastros')
+def import_legacy():
+    if session['role']!='admin': return err('Acesso restrito',403)
+    d=body()
+    if not d or type(d.get('preview')) is not bool: return err('Informe modo de conferência ou importação.')
+    try:
+        with db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            result=legacy_import.apply(c,d.get('document'),preview=d['preview'])
+        return jsonify(result)
+    except ValueError as e: return err(str(e))
+    except sqlite3.Error: return err('Falha no banco; nenhuma importação parcial foi gravada.',503)
 
 @app.errorhandler(413)
 def too_big(e): return err('Arquivo excede 16 MB',413)
