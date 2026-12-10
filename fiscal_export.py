@@ -13,9 +13,10 @@ def company_defaults(config):
         if not str(d.get(k,'')).strip() or (k=='nome' and str(d.get(k,'')).strip().casefold()=='padaria santo antonio'):d[k]=v
     return d
 
-def numbering(config):
-    a,b=str(config.get('serie','')),str(config.get('proximo_numero',''))
-    if not re.fullmatch('[0-9]{1,3}',a) or not 1<=int(a)<=889:raise wlg.FiscalError('Configure uma série de homologação disponível entre 1 e 889. Não use 900.')
+def numbering(config,ambiente=2):
+    if ambiente not in (1,2):raise wlg.FiscalError('Ambiente inválido.')
+    a,b=(str(config.get(k,'')) for k in (('serie_producao','proximo_numero_producao') if ambiente==1 else ('serie','proximo_numero')))
+    if not re.fullmatch('[0-9]{1,3}',a) or not 1<=int(a)<=889:raise wlg.FiscalError('Configure uma série disponível no ambiente selecionado entre 1 e 889. Não use 900.')
     if not re.fullmatch('[0-9]{1,9}',b) or not 1<=int(b)<=999999999:raise wlg.FiscalError('Configure o próximo número disponível na WLG.')
     return int(a),int(b)
 

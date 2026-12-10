@@ -103,7 +103,7 @@ def login():
 def logout(): session.clear(); return jsonify(ok=True)
 
 @app.get('/api/session')
-def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='8.5-exportacao')
+def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='8.6-exportacao',wlg_ambiente=os.getenv('WLG_AMBIENTE','2'))
 
 PAYMENTS={'Pix','Dinheiro','Cartão de crédito','Cartão de débito','A prazo'}
 
@@ -168,10 +168,11 @@ def records(kind):
                 if kind=='produtos': d['preco']=str(decimal(d['preco']).quantize(Decimal('.01'),rounding=ROUND_HALF_UP))
         except (ValueError, KeyError, TypeError, InvalidOperation, OverflowError): return err('Confira os campos, cliente, produtos e quantidades')
         if kind=='config':
-            serie=str(d.get('serie','')).strip(); numero=str(d.get('proximo_numero','')).strip()
-            if serie and (not serie.isascii() or not serie.isdigit() or not 1<=int(serie)<=889): return err('Série de homologação inválida. Utilize uma série disponível de 1 a 889 (900 é incompatível com a emissão comum).')
-            if numero and (not numero.isascii() or not numero.isdigit() or not 1<=int(numero)<=999999999): return err('Próximo número de homologação inválido.')
-            d['serie']=str(int(serie)) if serie else ''; d['proximo_numero']=str(int(numero)) if numero else ''
+            for sk,nk in [('serie','proximo_numero'),('serie_producao','proximo_numero_producao')]:
+                serie=str(d.get(sk,'')).strip(); numero=str(d.get(nk,'')).strip()
+                if serie and (not serie.isascii() or not serie.isdigit() or len(serie)>3 or not 1<=int(serie)<=889): return err('Série fiscal inválida. Utilize uma série disponível de 1 a 889.')
+                if numero and (not numero.isascii() or not numero.isdigit() or len(numero)>9 or not 1<=int(numero)<=999999999): return err('Próximo número fiscal inválido.')
+                d[sk]=str(int(serie)) if serie else ''; d[nk]=str(int(numero)) if numero else ''
             run(c,f'DELETE FROM {TABLE} WHERE kind=?',(kind,))
         r=run(c,f'INSERT INTO {TABLE}(kind,data) VALUES(?,?) RETURNING id',(kind,json.dumps(d,ensure_ascii=False))).fetchone()
         return jsonify(id=r['id'],**d)
@@ -321,8 +322,11 @@ def export_xml(kind,id):
 @app.post('/api/exportacao/<int:id>/wlg')
 def export_wlg(id):
     if session['role']!='admin':return err('Acesso restrito',403)
-    if os.getenv('WLG_AMBIENTE','2')!='2':return err('Somente homologação permitida',403)
-    if (body() or {}).get('confirmado') is not True:return err('Confira a numeração de homologação na WLG.')
+    raw_env=os.getenv('WLG_AMBIENTE','2')
+    if raw_env not in ('1','2'):return err('WLG_AMBIENTE deve ser 1 (produção) ou 2 (homologação).',403)
+    ambiente=int(raw_env); d=body() or {}
+    if d.get('confirmado') is not True:return err('Confira a numeração no ambiente correto da WLG.')
+    if ambiente==1 and (d.get('producao_confirmada') is not True or d.get('venda_real') is not True or d.get('guarda_externa') is not True):return err('Produção: confirme credenciamento, CSC, tributação, venda real e guarda externa dos documentos e numeração.',403)
     try:
         with db() as c:
             c.execute('BEGIN IMMEDIATE')
@@ -330,21 +334,24 @@ def export_wlg(id):
             if sale.get('wlg'):return err('Já há tentativa de emissão nesta venda. Consulte a WLG; não exporte para novo envio.',409)
             if sale.get('exportacao_wlg'):
                 payload=sale['exportacao_wlg']['payload']
+                if payload.get('tipoAmbiente')!=ambiente:return err('Esta venda já tem exportação reservada em outro ambiente. Não converta ou reenvie a venda.',409)
+                if str(payload['ide']['serie'])!=str(d.get('serie')) or str(payload['ide']['numero'])!=str(d.get('numero')):return err('A numeração exibida mudou. Abra novamente a exportação.',409)
             else:
                 row=c.execute("SELECT id,data FROM records WHERE kind='config' ORDER BY id DESC LIMIT 1").fetchone()
                 if not row:return err('Salve a configuração fiscal antes de exportar.')
                 config=fiscal_export.company_defaults(json.loads(row['data']))
-                serie,numero=fiscal_export.numbering(config)
+                serie,numero=fiscal_export.numbering(config,ambiente)
+                if str(serie)!=str(d.get('serie')) or str(numero)!=str(d.get('numero')):return err('A numeração exibida mudou. Abra novamente a exportação e confira na WLG.',409)
                 for rec in c.execute("SELECT data FROM records WHERE kind='vendas'"):
                     other=json.loads(rec['data'])
                     for f in (other.get('wlg') or {},other.get('exportacao_wlg') or {}):
-                        if str(f.get('serie'))==str(serie) and str(f.get('numero'))==str(numero):return err('Numeração já reservada neste banco. Confira a WLG.',409)
-                payload=wlg.build(sale,config,serie,numero,os.getenv('WLG_EMPRESA_ID'))
-                sale['exportacao_wlg']=dict(serie=serie,numero=numero,payload=payload,status='EXPORTADO — NÃO TRANSMITIDO PELO SISTEMA')
+                        if str(f.get('ambiente',(f.get('payload') or {}).get('tipoAmbiente',2)))==str(ambiente) and str(f.get('serie'))==str(serie) and str(f.get('numero'))==str(numero):return err('Numeração já reservada neste banco. Confira a WLG.',409)
+                payload=wlg.build(sale,config,serie,numero,os.getenv('WLG_EMPRESA_ID'),ambiente)
+                sale['exportacao_wlg']=dict(ambiente=ambiente,serie=serie,numero=numero,payload=payload,status='EXPORTADO — NÃO TRANSMITIDO PELO SISTEMA')
                 c.execute('UPDATE records SET data=? WHERE id=?',(json.dumps(sale,ensure_ascii=False),id))
-                config['proximo_numero']=str(numero+1) if numero<999999999 else ''
+                config['proximo_numero_producao' if ambiente==1 else 'proximo_numero']=str(numero+1) if numero<999999999 else ''
                 c.execute('UPDATE records SET data=? WHERE id=?',(json.dumps(config,ensure_ascii=False),row['id']))
-        return send_file(BytesIO(json.dumps(payload,ensure_ascii=False,indent=2).encode()),mimetype='application/json',as_attachment=True,download_name=f'WLG-HOMOLOGACAO-{id}.json')
+        return send_file(BytesIO(json.dumps(payload,ensure_ascii=False,indent=2).encode()),mimetype='application/json',as_attachment=True,download_name=f'WLG-{"PRODUCAO" if ambiente==1 else "HOMOLOGACAO"}-{id}.json')
     except wlg.FiscalError as e:return err(str(e))
     except (ValueError,KeyError,TypeError):return err('Confira os dados da venda e da numeração.')
 
