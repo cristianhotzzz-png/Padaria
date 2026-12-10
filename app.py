@@ -1,5 +1,6 @@
 import os, json, hmac, sqlite3, time, threading, secrets
 import legacy_import
+import wlg
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
@@ -96,7 +97,7 @@ def login():
 def logout(): session.clear(); return jsonify(ok=True)
 
 @app.get('/api/session')
-def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='7.1')
+def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='8.0-homologacao')
 
 PAYMENTS={'Pix','Dinheiro','Cartão de crédito','Cartão de débito','A prazo'}
 
@@ -138,14 +139,17 @@ def records(kind):
                     if q<=0 or q!=q.quantize(Decimal('.001')): raise ValueError()
                     pid=int(i['productId']); p=lookup(c,'produtos',pid); price=decimal(p['preco'])
                     subtotal=(q*price).quantize(Decimal('.01'),rounding=ROUND_HALF_UP); total+=subtotal
-                    result.append(dict(productId=pid,qty=str(q),name=p['nome'],price=str(price),subtotal=str(subtotal),**{k:p.get(k,'') for k in ('ncm','cfop','csosn','cest','origem','unidade','pis','cofins','codigo','gtin')}))
+                    result.append(dict(productId=pid,qty=str(q),name=p['nome'],price=str(price),subtotal=str(subtotal),**{k:p.get(k,'') for k in ('ncm','cfop','csosn','cest','origem','unidade','pis','cofins','codigo','gtin','fiscal_confirmado')}))
                 client=d.get('clientId') or ''
                 received=None
                 if kind=='vendas' and d['payment']=='Dinheiro' and d.get('recebido') not in (None,''):
                     received=decimal(d['recebido'])
                     if received!=received.quantize(Decimal('.01')) or received<total:
                         return err('Valor recebido deve cobrir o total e ter até duas casas decimais.')
+                nome=str(d.get('consumidor_nome','')).strip(); cpf=wlg.digits(d.get('consumidor_cpf',''))
+                if len(nome)>120 or (cpf and not wlg.cpf_valid(cpf)): return err('Nome ou CPF do consumidor inválido')
                 d=dict(items=result,clientId=str(client),payment=d['payment'],total=str(total),date=datetime.now(timezone.utc).isoformat(),status='Pendente de emissão' if kind=='notas' else 'Registrada')
+                if kind=='vendas': d.update(consumidor_nome=nome,consumidor_cpf=cpf)
                 if received is not None: d.update(recebido=str(received),troco=str(received-total))
                 if kind=='notas': d.update(observacao=obs.strip(),manual_status='pendente',solicitado_por=session['role'])
                 if client: d['cliente']=lookup(c,'clientes',client)
@@ -259,6 +263,81 @@ def import_legacy():
         return jsonify(result)
     except ValueError as e: return err(str(e))
     except sqlite3.Error: return err('Falha no banco; nenhuma importação parcial foi gravada.',503)
+
+# Homologation only. Store reservation before network I/O; never automatically retry.
+@app.post('/api/wlg/testar')
+def wlg_test():
+    if session['role']!='admin': return err('Acesso restrito',403)
+    try:
+        rows=wlg.request('/empresas')
+        target=os.getenv('WLG_EMPRESA_ID','')
+        if not isinstance(rows,list) or not any(x.get('empresaId')==target for x in rows): return err('Empresa não encontrada na credencial WLG',409)
+        return jsonify(ok=True)
+    except wlg.FiscalError as e: return err(str(e),502)
+
+@app.post('/api/wlg/<int:id>/emitir')
+def wlg_emit(id):
+    if session['role']!='admin': return err('Acesso restrito',403)
+    if os.getenv('WLG_AMBIENTE','2')!='2': return err('Somente homologação permitida',403)
+    d=body() or {}
+    try:
+        serie=int(d['serie']); numero=int(d['numero'])
+        if not 1<=serie<=999 or not 1<=numero<=999999999: raise ValueError()
+        with db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            sale=lookup(c,'vendas',id)
+            if sale.get('wlg'): return err('Já existe tentativa fiscal. Consulte a WLG; não reenvie.',409)
+            for row in c.execute("SELECT data FROM records WHERE kind='vendas'"):
+                f=json.loads(row['data']).get('wlg',{})
+                if f.get('serie')==serie and f.get('numero')==numero: return err('Numeração já utilizada neste banco',409)
+            row=c.execute("SELECT data FROM records WHERE kind='config' ORDER BY id DESC LIMIT 1").fetchone()
+            payload=wlg.build(sale,json.loads(row['data']) if row else {},serie,numero,os.getenv('WLG_EMPRESA_ID'))
+            # Verify auth before reservation; GET only, no fiscal side effects.
+            wlg.get_token()
+            sale['wlg']=dict(status='ENVIO_INICIADO',serie=serie,numero=numero,ambiente=2)
+            c.execute("UPDATE records SET data=? WHERE id=?",(json.dumps(sale,ensure_ascii=False),id))
+        try:
+            result=wlg.request('/nfe','POST',payload)
+            op=str(result.get('operationId',''))
+            import uuid
+            uuid.UUID(op)
+        except (wlg.FiscalError,ValueError,AttributeError):
+            return err('Resultado incerto. Confira a numeração no portal WLG antes de qualquer nova emissão.',502)
+        with db() as c:
+            c.execute('BEGIN IMMEDIATE'); sale=lookup(c,'vendas',id); sale['wlg'].update(operationId=op,status='PROCESSANDO'); c.execute('UPDATE records SET data=? WHERE id=?',(json.dumps(sale,ensure_ascii=False),id))
+        return jsonify(ok=True,**sale['wlg'])
+    except wlg.FiscalError as e:return err(str(e))
+    except (ValueError,KeyError,TypeError):return err('Confira série, número e dados da venda')
+
+@app.post('/api/wlg/<int:id>/consultar')
+def wlg_consult(id):
+    if session['role']!='admin':return err('Acesso restrito',403)
+    try:
+        with db() as c: sale=lookup(c,'vendas',id)
+        f=sale.get('wlg',{}); op=f.get('operationId')
+        import uuid
+        uuid.UUID(op or '')
+        r=wlg.request('/operacoes/'+op)
+        with db() as c:
+            c.execute('BEGIN IMMEDIATE'); sale=lookup(c,'vendas',id); f=sale['wlg']; f.update({k:r[k] for k in ('status','chave','protocolo','cStat','mensagem') if k in r}); c.execute('UPDATE records SET data=? WHERE id=?',(json.dumps(sale,ensure_ascii=False),id))
+        return jsonify(f)
+    except wlg.FiscalError as e:return err(str(e),502)
+    except (ValueError,KeyError,TypeError):return err('Operação não encontrada; consulte o portal WLG.')
+
+@app.get('/api/wlg/<int:id>/<arquivo>')
+def wlg_download(id,arquivo):
+    if session['role']!='admin':return err('Acesso restrito',403)
+    if arquivo not in ('danfe','xml'):return err('Arquivo inválido',404)
+    try:
+        with db() as c: f=lookup(c,'vendas',id).get('wlg',{})
+        chave=str(f.get('chave',''))
+        if str(f.get('cStat'))!='100' or len(chave)!=44 or not chave.isdigit():return err('Aguardando autorização em homologação',409)
+        content=wlg.request('/nfe/'+chave+'/'+arquivo,binary=True)
+        if arquivo=='danfe' and not content.startswith(b'%PDF'):return err('WLG não retornou PDF',502)
+        if arquivo=='xml' and not content.lstrip().startswith(b'<'):return err('WLG não retornou XML',502)
+        return send_file(BytesIO(content),mimetype='application/pdf' if arquivo=='danfe' else 'application/xml',as_attachment=arquivo=='xml',download_name='homologacao-'+chave+('.pdf' if arquivo=='danfe' else '.xml'))
+    except wlg.FiscalError as e:return err(str(e),502)
+    except ValueError:return err('Venda não encontrada',404)
 
 @app.errorhandler(413)
 def too_big(e): return err('Arquivo excede 16 MB',413)
