@@ -45,12 +45,16 @@ def build(sale,config,serie,numero,empresa):
     items=[]
     for idx,i in enumerate(sale['items']):
         if str(i.get('fiscal_confirmado','')).lower()!='sim': raise FiscalError('Revise e confirme tributação de '+i['name'])
-        if len(digits(i.get('ncm')))!=8 or str(i.get('cfop')) not in ('5101','5102') or str(i.get('csosn'))!='102' or str(i.get('origem')) not in tuple('012345678') or str(i.get('pis')) not in ('07','08','09') or str(i.get('cofins')) not in ('07','08','09'): raise FiscalError('Tributação fora do cenário inicial: '+i['name'])
+        if len(digits(i.get('ncm')))!=8 or str(i.get('cfop')) not in ('5101','5102') or str(i.get('csosn'))!='102' or str(i.get('origem')) not in tuple('012345678') or str(i.get('pis')) not in ('07','08','09','99') or str(i.get('cofins')) not in ('07','08','09','99'): raise FiscalError('Tributação fora do cenário inicial: '+i['name'])
         gtin=i.get('gtin') or 'SEM GTIN'
         if gtin!='SEM GTIN' and (not str(gtin).isdigit() or len(str(gtin)) not in (8,12,13,14)): raise FiscalError('GTIN inválido: '+i['name'])
         unit=i.get('unidade')
         if unit not in ('UN','KG'):raise FiscalError('Unidade inválida')
         row=dict(cProd=str(i.get('codigo') or i['productId']),cean=gtin,xProd='NOTA FISCAL EMITIDA EM AMBIENTE DE HOMOLOGACAO - SEM VALOR FISCAL' if idx==0 else i['name'],ncm=digits(i['ncm']),cfop=i['cfop'],uCom=unit,qCom=float(i['qty']),vUnCom=float(i['price']),vProd=float(i['subtotal']),ceanTrib=gtin,uTrib=unit,qTrib=float(i['qty']),vUnTrib=float(i['price']),indTot='1',imposto=dict(icms=dict(orig=i['origem'],cst='102'),pis=dict(cst=i['pis']),cofins=dict(cst=i['cofins'])))
+        # CST 99: somente cenário sem destaque de contribuições, confirmado pelo contador.
+        for tax, rate, value in [('pis','pPis','vPis'),('cofins','pCofins','vCofins')]:
+            if str(i[tax])=='99':
+                row['imposto'][tax].update(vbc=0, **{rate:0,value:0})
         if i.get('cest'):row['cest']=digits(i['cest'])
         items.append(row)
     total=float(sale['total']); received=float(sale.get('recebido',total)); troco=float(sale.get('troco',0))
