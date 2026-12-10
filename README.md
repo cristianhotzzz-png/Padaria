@@ -1,4 +1,4 @@
-# Padaria Santo Antonio — V6.0 SQLite
+# Padaria Santo Antonio — V7.1 SQLite (Render gratuito)
 
 ## Atualização segura
 1. Se a V5 estiver funcionando, entre como administrador e baixe um backup JSON na aba Backup antes de qualquer deploy. Não apague o banco antigo.
@@ -30,3 +30,9 @@ A sintaxe Python/JS e o importador SQLite foram verificados no ambiente de desen
 - No Chrome selecione a Elgin i9, tamanho de papel conforme driver, escala 100%, margens nenhuma e desative cabeçalhos e rodapés. A impressão abre o diálogo padrão: sem impressão silenciosa ou comando ESC/POS direto.
 - Solicitações de NF-e também têm cupom interno, sem valor fiscal. O layout A4 anterior permanece disponível.
 - Teste de sintaxe Python e JavaScript realizado; teste físico da impressora e execução Flask ainda necessários.
+
+## V7.1 — uso gratuito
+- Não exige disco pago ou banco externo. Mantenha o caminho padrão `padaria.db` (deixe DB_PATH ausente se não utiliza disco). Se já existe banco em outro caminho, exporte antes de alterar.
+- O aviso destacado foi movido para Backup; o painel inicial continua mostrando o status de armazenamento e ganhou um botão Baixar backup para o administrador.
+- No Render gratuito, reinicializações e deploys podem apagar todos os registros posteriores ao último backup. Não há persistência garantida, nem recuperação automática. Faça backup ao encerrar cada turno e antes de atualizar, e guarde o arquivo fora do servidor em local seguro. Restaure o backup mais recente em banco vazio; a importação V6 contém apenas cadastros antigos, não as vendas novas. Não envie dados pessoais ao GitHub.
+- Login, PDV, impressão Elgin i9, cadastros e solicitações de NF-e preservados.
