@@ -1,5 +1,7 @@
 import os, json, hmac, sqlite3, time, threading, secrets
 import legacy_import
+import seed_catalog
+from pathlib import Path
 import wlg
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
@@ -44,6 +46,9 @@ def init_db():
         c.execute('PRAGMA journal_mode=WAL')
         c.execute('CREATE TABLE IF NOT EXISTS records (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, data TEXT NOT NULL)')
         c.execute('CREATE INDEX IF NOT EXISTS records_kind_idx ON records(kind)')
+        c.execute('BEGIN IMMEDIATE')
+        result=seed_catalog.initialize(c,os.getenv('CADASTROS_SEED_KEY',''),Path(__file__).with_name('cadastros_iniciais.enc'))
+        if result: print('Cadastros iniciais:',result['inserted'],flush=True)
 init_db()
 
 def err(msg, status=400): return jsonify(error=msg), status
@@ -97,7 +102,7 @@ def login():
 def logout(): session.clear(); return jsonify(ok=True)
 
 @app.get('/api/session')
-def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='8.0-homologacao')
+def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='8.1-homologacao')
 
 PAYMENTS={'Pix','Dinheiro','Cartão de crédito','Cartão de débito','A prazo'}
 
@@ -215,7 +220,9 @@ def restore():
     except (ValueError, KeyError, TypeError, InvalidOperation, OverflowError): return err('Backup contém registros inválidos')
     with db() as c:
         c.execute('BEGIN IMMEDIATE')
-        if c.execute(f'SELECT 1 FROM {TABLE} LIMIT 1').fetchone(): return err('Restauração permitida apenas em banco vazio; nenhum dado foi alterado.',409)
+        if c.execute(f'SELECT 1 FROM {TABLE} LIMIT 1').fetchone():
+            if not seed_catalog.pristine(c): return err('Restauração permitida apenas em banco vazio ou com cadastros iniciais intactos; nenhum dado foi alterado.',409)
+            seed_catalog.clear_pristine(c)
         for r in rows: run(c,f'INSERT INTO {TABLE}(id,kind,data) VALUES(?,?,?)',(r['id'],r['kind'],json.dumps(r['data'],ensure_ascii=False)))
     return jsonify(ok=True,count=len(rows))
 
