@@ -46,3 +46,7 @@ Referência: https://wlgsistemas.com.br/api-emissao-nfe e JSON de exemplo do Swa
 
 ## V8.1 — cadastros iniciais criptografados
 Antes do deploy, faça backup completo. Suba todos os arquivos do ZIP, incluindo cadastros_iniciais.enc. Em Environment do Render, adicione CADASTROS_SEED_KEY com o conteúdo do arquivo de chave separado (não suba a chave ao GitHub). Mantenha as outras variáveis. A primeira inicialização de cada banco importa os 356 registros sem sobrescrever conflitos. Reinícios com banco intacto não repetem a importação. Se o banco for apagado, a base original retorna; vendas, alterações, configurações e novos registros dependem de backup. Restaure backup completo somente quando o banco estiver vazio ou contendo a base inicial sem alterações. O banco e a chave não devem ser publicados. Homologação fiscal permanece inalterada.
+
+
+## V8.2
+Corrige referência a variáveis inexistentes na renderização do carrinho. Mantém a mesma chave CADASTROS_SEED_KEY e demais configurações.
