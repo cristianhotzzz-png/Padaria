@@ -22,3 +22,11 @@
 ## Verificação
 `python test_import.py` testa importação, prévia, conflito, reimportação e atomicidade. `python test_manual.py` é o teste anterior de fluxo manual (requer Flask).
 A sintaxe Python/JS e o importador SQLite foram verificados no ambiente de desenvolvimento. O servidor completo depende de Flask e ainda deve ser testado no Render/local.
+
+## V7 — Elgin i9 / bobina 80 mm
+- Faça backup JSON antes do deploy. Mesma estrutura SQLite; sem migração de tabela. Em Render gratuito os arquivos locais são temporários; use disco persistente para uso real.
+- Configure a Elgin i9 no Windows e teste uma página nas propriedades da impressora. Configure papel de 80 mm no driver (área útil aproximada de 72 mm) e guilhotina, se disponível.
+- No PDV, escolha o pagamento e, para dinheiro, informe opcionalmente o valor recebido. Clique em Finalizar venda e imprimir. A venda é registrada antes de abrir o diálogo de impressão. Se cancelar o diálogo, a venda continua registrada: reimprima no histórico, não registre outra venda.
+- No Chrome selecione a Elgin i9, tamanho de papel conforme driver, escala 100%, margens nenhuma e desative cabeçalhos e rodapés. A impressão abre o diálogo padrão: sem impressão silenciosa ou comando ESC/POS direto.
+- Solicitações de NF-e também têm cupom interno, sem valor fiscal. O layout A4 anterior permanece disponível.
+- Teste de sintaxe Python e JavaScript realizado; teste físico da impressora e execução Flask ainda necessários.

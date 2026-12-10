@@ -96,7 +96,7 @@ def login():
 def logout(): session.clear(); return jsonify(ok=True)
 
 @app.get('/api/session')
-def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='6.0')
+def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='7.0')
 
 PAYMENTS={'Pix','Dinheiro','Cartão de crédito','Cartão de débito','A prazo'}
 
@@ -140,7 +140,13 @@ def records(kind):
                     subtotal=(q*price).quantize(Decimal('.01'),rounding=ROUND_HALF_UP); total+=subtotal
                     result.append(dict(productId=pid,qty=str(q),name=p['nome'],price=str(price),subtotal=str(subtotal),**{k:p.get(k,'') for k in ('ncm','cfop','csosn','cest','origem','unidade','pis','cofins','codigo','gtin')}))
                 client=d.get('clientId') or ''
+                received=None
+                if kind=='vendas' and d['payment']=='Dinheiro' and d.get('recebido') not in (None,''):
+                    received=decimal(d['recebido'])
+                    if received!=received.quantize(Decimal('.01')) or received<total:
+                        return err('Valor recebido deve cobrir o total e ter até duas casas decimais.')
                 d=dict(items=result,clientId=str(client),payment=d['payment'],total=str(total),date=datetime.now(timezone.utc).isoformat(),status='Pendente de emissão' if kind=='notas' else 'Registrada')
+                if received is not None: d.update(recebido=str(received),troco=str(received-total))
                 if kind=='notas': d.update(observacao=obs.strip(),manual_status='pendente',solicitado_por=session['role'])
                 if client: d['cliente']=lookup(c,'clientes',client)
                 elif kind=='notas': raise ValueError()
