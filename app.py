@@ -3,6 +3,7 @@ import legacy_import
 import seed_catalog
 from pathlib import Path
 import wlg
+import fiscal_export
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
@@ -102,7 +103,7 @@ def login():
 def logout(): session.clear(); return jsonify(ok=True)
 
 @app.get('/api/session')
-def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='8.4-homologacao')
+def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='8.5-exportacao')
 
 PAYMENTS={'Pix','Dinheiro','Cartão de crédito','Cartão de débito','A prazo'}
 
@@ -126,7 +127,10 @@ def records(kind):
     if kind not in KINDS: return err('Inválido',404)
     if session['role']=='operator' and (kind not in {'clientes','produtos','vendas','notas','config'} or request.method=='POST' and kind not in {'clientes','vendas','notas'}): return err('Acesso restrito',403)
     with db() as c:
-        if request.method=='GET': return jsonify([unpack(r) for r in run(c,f'SELECT * FROM {TABLE} WHERE kind=? ORDER BY id DESC',(kind,))])
+        if request.method=='GET':
+            rows=[unpack(r) for r in run(c,f'SELECT * FROM {TABLE} WHERE kind=? ORDER BY id DESC',(kind,))]
+            if kind=='config': return jsonify([fiscal_export.company_defaults(rows[0] if rows else {})])
+            return jsonify(rows)
         d=body()
         if d is None: return err('Dados inválidos')
         d.pop('id',None)
@@ -165,7 +169,7 @@ def records(kind):
         except (ValueError, KeyError, TypeError, InvalidOperation, OverflowError): return err('Confira os campos, cliente, produtos e quantidades')
         if kind=='config':
             serie=str(d.get('serie','')).strip(); numero=str(d.get('proximo_numero','')).strip()
-            if serie and (not serie.isascii() or not serie.isdigit() or not 1<=int(serie)<=999): return err('Série de homologação inválida.')
+            if serie and (not serie.isascii() or not serie.isdigit() or not 1<=int(serie)<=889): return err('Série de homologação inválida. Utilize uma série disponível de 1 a 889 (900 é incompatível com a emissão comum).')
             if numero and (not numero.isascii() or not numero.isdigit() or not 1<=int(numero)<=999999999): return err('Próximo número de homologação inválido.')
             d['serie']=str(int(serie)) if serie else ''; d['proximo_numero']=str(int(numero)) if numero else ''
             run(c,f'DELETE FROM {TABLE} WHERE kind=?',(kind,))
@@ -289,46 +293,60 @@ def wlg_test():
 
 @app.post('/api/wlg/<int:id>/emitir')
 def wlg_emit(id):
-    if session['role']!='admin': return err('Acesso restrito',403)
-    if os.getenv('WLG_AMBIENTE','2')!='2': return err('Somente homologação permitida',403)
-    d=body() or {}
+    return err('Emissão direta desativada nesta versão. Exporte o JSON e utilize o Swagger WLG.',409)
+
+@app.get('/api/revisao-fiscal')
+def fiscal_review():
+    if session['role']!='admin':return err('Acesso restrito',403)
+    return jsonify(fiscal_export.REVIEW)
+
+@app.get('/api/revisao-fiscal/csv')
+def fiscal_review_csv():
+    if session['role']!='admin':return err('Acesso restrito',403)
+    return send_file(Path(__file__).with_name('REVISAO_PRODUTOS.csv'),mimetype='text/csv',as_attachment=True,download_name='revisao-fiscal-produtos.csv')
+
+@app.get('/api/exportacao/<kind>/<int:id>/xml')
+def export_xml(kind,id):
+    if session['role']!='admin':return err('Acesso restrito',403)
+    if kind not in ('vendas','notas'):return err('Registro inválido',404)
     try:
-        if d.get('confirmado') is not True: return err('Confirme a série e o próximo número no portal WLG antes de transmitir.')
-        if not str(d.get('serie','')).isascii() or not str(d.get('serie','')).isdigit() or not str(d.get('numero','')).isascii() or not str(d.get('numero','')).isdigit(): return err('Série e número devem ser inteiros positivos.')
-        serie=int(d['serie']); numero=int(d['numero'])
-        if not 1<=serie<=999 or not 1<=numero<=999999999: return err('Série ou número fora do intervalo permitido.')
+        with db() as c:
+            sale=lookup(c,kind,id)
+            row=c.execute("SELECT data FROM records WHERE kind='config' ORDER BY id DESC LIMIT 1").fetchone()
+            config=fiscal_export.company_defaults(json.loads(row['data']) if row else {})
+        content=fiscal_export.draft_xml(sale,config,id,kind)
+        return send_file(BytesIO(content),mimetype='application/xml',as_attachment=True,download_name=f'REGISTRO-SEM-VALOR-FISCAL-{kind}-{id}.xml')
+    except (ValueError,KeyError,TypeError):return err('Registro não encontrado ou inválido',404)
+
+@app.post('/api/exportacao/<int:id>/wlg')
+def export_wlg(id):
+    if session['role']!='admin':return err('Acesso restrito',403)
+    if os.getenv('WLG_AMBIENTE','2')!='2':return err('Somente homologação permitida',403)
+    if (body() or {}).get('confirmado') is not True:return err('Confira a numeração de homologação na WLG.')
+    try:
         with db() as c:
             c.execute('BEGIN IMMEDIATE')
             sale=lookup(c,'vendas',id)
-            if sale.get('wlg'): return err('Já existe tentativa fiscal. Consulte a WLG; não reenvie.',409)
-            for row in c.execute("SELECT data FROM records WHERE kind='vendas'"):
-                f=json.loads(row['data']).get('wlg',{})
-                if f.get('serie')==serie and f.get('numero')==numero: return err('Numeração já utilizada neste banco',409)
-            row=c.execute("SELECT id,data FROM records WHERE kind='config' ORDER BY id DESC LIMIT 1").fetchone()
-            config=json.loads(row['data']) if row else {}
-            if str(config.get('serie',''))!=str(serie) or str(config.get('proximo_numero',''))!=str(numero): return err('Numeração mudou ou não está configurada. Confira a WLG e salve a série e o próximo número em Configurações.',409)
-            payload=wlg.build(sale,config,serie,numero,os.getenv('WLG_EMPRESA_ID'))
-            # Verify auth before reservation; GET only, no fiscal side effects.
-            wlg.get_token()
-            sale['wlg']=dict(status='ENVIO_INICIADO',serie=serie,numero=numero,ambiente=2)
-            c.execute("UPDATE records SET data=? WHERE id=?",(json.dumps(sale,ensure_ascii=False),id))
-            config['proximo_numero']=str(numero+1) if numero<999999999 else ''
-            c.execute("UPDATE records SET data=? WHERE id=?",(json.dumps(config,ensure_ascii=False),row['id']))
-        try:
-            result=wlg.request('/nfe','POST',payload)
-            op=str(result.get('operationId',''))
-            import uuid
-            uuid.UUID(op)
-        except (wlg.FiscalError,ValueError,AttributeError) as e:
-            msg=str(e) if isinstance(e,wlg.FiscalError) else 'Resposta sem identificador de operação válido.'
-            with db() as c:
-                c.execute('BEGIN IMMEDIATE'); sale=lookup(c,'vendas',id); sale['wlg'].update(status='RESULTADO_INCERTO',mensagem=msg); c.execute('UPDATE records SET data=? WHERE id=?',(json.dumps(sale,ensure_ascii=False),id))
-            return err(msg+' Resultado incerto: confira o portal WLG antes de nova emissão.',502)
-        with db() as c:
-            c.execute('BEGIN IMMEDIATE'); sale=lookup(c,'vendas',id); sale['wlg'].update(operationId=op,status='PROCESSANDO'); c.execute('UPDATE records SET data=? WHERE id=?',(json.dumps(sale,ensure_ascii=False),id))
-        return jsonify(ok=True,**sale['wlg'])
+            if sale.get('wlg'):return err('Já há tentativa de emissão nesta venda. Consulte a WLG; não exporte para novo envio.',409)
+            if sale.get('exportacao_wlg'):
+                payload=sale['exportacao_wlg']['payload']
+            else:
+                row=c.execute("SELECT id,data FROM records WHERE kind='config' ORDER BY id DESC LIMIT 1").fetchone()
+                if not row:return err('Salve a configuração fiscal antes de exportar.')
+                config=fiscal_export.company_defaults(json.loads(row['data']))
+                serie,numero=fiscal_export.numbering(config)
+                for rec in c.execute("SELECT data FROM records WHERE kind='vendas'"):
+                    other=json.loads(rec['data'])
+                    for f in (other.get('wlg') or {},other.get('exportacao_wlg') or {}):
+                        if str(f.get('serie'))==str(serie) and str(f.get('numero'))==str(numero):return err('Numeração já reservada neste banco. Confira a WLG.',409)
+                payload=wlg.build(sale,config,serie,numero,os.getenv('WLG_EMPRESA_ID'))
+                sale['exportacao_wlg']=dict(serie=serie,numero=numero,payload=payload,status='EXPORTADO — NÃO TRANSMITIDO PELO SISTEMA')
+                c.execute('UPDATE records SET data=? WHERE id=?',(json.dumps(sale,ensure_ascii=False),id))
+                config['proximo_numero']=str(numero+1) if numero<999999999 else ''
+                c.execute('UPDATE records SET data=? WHERE id=?',(json.dumps(config,ensure_ascii=False),row['id']))
+        return send_file(BytesIO(json.dumps(payload,ensure_ascii=False,indent=2).encode()),mimetype='application/json',as_attachment=True,download_name=f'WLG-HOMOLOGACAO-{id}.json')
     except wlg.FiscalError as e:return err(str(e))
-    except (ValueError,KeyError,TypeError):return err('Confira série, número e dados da venda')
+    except (ValueError,KeyError,TypeError):return err('Confira os dados da venda e da numeração.')
 
 @app.post('/api/wlg/<int:id>/consultar')
 def wlg_consult(id):

@@ -33,7 +33,10 @@ def cpf_valid(s):
     s=digits(s)
     if len(s)!=11 or len(set(s))==1:return False
     return all(((sum(int(s[j])*(n+1-j) for j in range(n))*10)%11)%10==int(s[n]) for n in (9,10))
+def gtin_valid(s):
+    return (len(s) in (8,12,13,14) and s.isascii() and s.isdigit() and len(set(s))>1 and not s.startswith(('700000','000000','224440')) and (sum(int(c)*(3 if j%2==0 else 1) for j,c in enumerate(reversed(s[:-1])))+int(s[-1]))%10==0)
 def build(sale,config,serie,numero,empresa):
+    if not 1<=serie<=889 or not 1<=numero<=999999999: raise FiscalError('Série ou número inválido para homologação.')
     if not empresa: raise FiscalError('Configure WLG_EMPRESA_ID.')
     if str(config.get('fiscal_confirmado','')).lower()!='sim': raise FiscalError('Confirme os dados fiscais com o contador e preencha fiscal confirmado = sim.')
     required=['nome','doc','ie','logradouro','numero','bairro','cidade','uf','cep','codigo_municipio']
@@ -47,7 +50,7 @@ def build(sale,config,serie,numero,empresa):
         if str(i.get('fiscal_confirmado','')).lower()!='sim': raise FiscalError('Revise e confirme tributação de '+i['name'])
         if len(digits(i.get('ncm')))!=8 or str(i.get('cfop')) not in ('5101','5102') or str(i.get('csosn'))!='102' or str(i.get('origem')) not in tuple('012345678') or str(i.get('pis')) not in ('07','08','09','99') or str(i.get('cofins')) not in ('07','08','09','99'): raise FiscalError('Tributação fora do cenário inicial: '+i['name'])
         gtin=i.get('gtin') or 'SEM GTIN'
-        if gtin!='SEM GTIN' and (not str(gtin).isdigit() or len(str(gtin)) not in (8,12,13,14)): raise FiscalError('GTIN inválido: '+i['name'])
+        if gtin!='SEM GTIN' and not gtin_valid(str(gtin)): raise FiscalError('GTIN inválido ou interno: '+i['name']+'. Confira o GTIN oficial; mantenha o código interno separado.')
         unit=i.get('unidade')
         if unit not in ('UN','KG'):raise FiscalError('Unidade inválida')
         row=dict(cProd=str(i.get('codigo') or i['productId']),cean=gtin,xProd='NOTA FISCAL EMITIDA EM AMBIENTE DE HOMOLOGACAO - SEM VALOR FISCAL' if idx==0 else i['name'],ncm=digits(i['ncm']),cfop=i['cfop'],uCom=unit,qCom=float(i['qty']),vUnCom=float(i['price']),vProd=float(i['subtotal']),ceanTrib=gtin,uTrib=unit,qTrib=float(i['qty']),vUnTrib=float(i['price']),indTot='1',imposto=dict(icms=dict(orig=i['origem'],cst='102'),pis=dict(cst=i['pis']),cofins=dict(cst=i['cofins'])))
