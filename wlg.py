@@ -1,4 +1,4 @@
-"""WLG Fiscal API: manual payload export in either environment. No automatic emission."""
+"""WLG Fiscal API: explicit direct transmission or manual export in either environment."""
 import os,json,urllib.request,urllib.error,re,time,threading
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 BASE='https://fiscal.wlgsistemas.com.br/api/v1'
@@ -119,3 +119,27 @@ def build(sale,config,serie,numero,empresa,ambiente=2,modelo=65):
 
     if destinatario is not None: payload['destinatario']=destinatario
     return payload
+
+
+def operation_fields(r,require_id=False):
+    import uuid
+    if not isinstance(r,dict):raise FiscalError('Resposta de operação inválida.')
+    out={k:r[k] for k in ('status','cStat','protocolo','mensagem','chave') if k in r and isinstance(r[k],(str,int))}
+    for target,source in [('chave','chaveNfe'),('mensagem','motivoErro')]:
+        if not out.get(target) and isinstance(r.get(source),str):out[target]=r[source]
+    if require_id:
+        try:out['operationId']=str(uuid.UUID(str(r.get('operationId',''))))
+        except ValueError:raise FiscalError('WLG não retornou identificador de operação válido.') from None
+    if not out:raise FiscalError('Resposta fiscal sem status reconhecido.')
+    return out
+
+def validate_xml(raw,chave,ambiente,protocolo):
+    from xml.etree import ElementTree as ET
+    ns={'n':'http://www.portalfiscal.inf.br/nfe'}
+    try:
+        root=ET.fromstring(raw)
+        inf=root.find('.//n:infNFe',ns); prot=root.find('.//n:infProt',ns)
+        if root.tag!='{http://www.portalfiscal.inf.br/nfe}nfeProc' or inf is None or prot is None:raise ValueError()
+        if inf.get('Id')!='NFe'+chave or inf.findtext('n:ide/n:tpAmb',namespaces=ns)!=str(ambiente):raise ValueError()
+        if any(prot.findtext('n:'+k,namespaces=ns)!=v for k,v in [('chNFe',chave),('tpAmb',str(ambiente)),('cStat','100'),('nProt',protocolo)]):raise ValueError()
+    except (ET.ParseError,ValueError,TypeError):raise FiscalError('XML retornado não confere com chave, protocolo ou ambiente autorizado.') from None

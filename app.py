@@ -111,7 +111,7 @@ def login():
 def logout(): session.clear(); return jsonify(ok=True)
 
 @app.get('/api/session')
-def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='9.0-revisao-contador',wlg_ambiente=os.getenv('WLG_AMBIENTE','2'))
+def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='9.1-emissao-direta',wlg_ambiente=os.getenv('WLG_AMBIENTE','2'))
 
 PAYMENTS={'Pix','Dinheiro','Cartão de crédito','Cartão de débito','A prazo'}
 
@@ -256,6 +256,7 @@ def note_status(id):
         r=run(c,f"SELECT data FROM {TABLE} WHERE kind='notas' AND id=?",(id,)).fetchone()
         if not r: return err('Solicitação não encontrada',404)
         n=json.loads(r['data']); old=n.get('manual_status','pendente')
+        if n.get('wlg'):return err('Nota vinculada à API WLG. Consulte o status fiscal antes de qualquer ação externa.',409)
         if action in ('cancelar','reabrir') and n.get('exportacao_wlg'):return err('Solicitação com JSON reservado: confira o documento na WLG antes de qualquer cancelamento.',409)
         if action=='reabrir':
             if old!='cancelada': return err('Somente solicitações canceladas podem ser reabertas.',409)
@@ -306,8 +307,9 @@ def wlg_test():
     except wlg.FiscalError as e: return err(str(e),502)
 
 @app.post('/api/wlg/<int:id>/emitir')
-def wlg_emit(id):
-    return err('Emissão direta desativada nesta versão. Exporte o JSON e utilize o Swagger WLG.',409)
+@app.post('/api/wlg/<kind>/<int:id>/emitir')
+def wlg_emit(id,kind='vendas'):
+    return export_wlg(id,kind,direct=True)
 
 @app.get('/api/revisao-fiscal')
 def fiscal_review():
@@ -352,7 +354,7 @@ def export_xml(kind,id):
 
 @app.post('/api/exportacao/<int:id>/wlg')
 @app.post('/api/exportacao/<kind>/<int:id>/wlg')
-def export_wlg(id,kind='vendas'):
+def export_wlg(id,kind='vendas',direct=False):
     if kind not in ('vendas','notas'):return err('Tipo inválido',404)
     modelo=55 if kind=='notas' else 65
     if session['role']!='admin':return err('Acesso restrito',403)
@@ -368,6 +370,7 @@ def export_wlg(id,kind='vendas'):
             if kind=='notas' and sale.get('manual_status')!='pendente':return err('Somente solicitações pendentes podem ser exportadas.',409)
             if sale.get('wlg'):return err('Já há tentativa de emissão nesta venda. Consulte a WLG; não exporte para novo envio.',409)
             if sale.get('exportacao_wlg'):
+                if direct:return err('JSON já reservado anteriormente. Pode ter sido enviado externamente; não retransmita. Confira no portal WLG.',409)
                 payload=sale['exportacao_wlg']['payload']
                 if payload.get('tipoAmbiente')!=ambiente or payload.get('ide',{}).get('modelo')!=modelo:return err('Esta venda já tem exportação reservada em outro ambiente. Não converta ou reenvie a venda.',409)
                 if str(payload['ide']['serie'])!=str(d.get('serie')) or str(payload['ide']['numero'])!=str(d.get('numero')):return err('A numeração exibida mudou. Abra novamente a exportação.',409)
@@ -385,43 +388,84 @@ def export_wlg(id,kind='vendas'):
                     for f in (other.get('wlg') or {},other.get('exportacao_wlg') or {}):
                         if str(f.get('ambiente',(f.get('payload') or {}).get('tipoAmbiente',2)))==str(ambiente) and str(f.get('serie'))==str(serie) and str(f.get('numero'))==str(numero):return err('Numeração já reservada neste banco. Confira a WLG.',409)
                 payload=wlg.build(sale,config,serie,numero,os.getenv('WLG_EMPRESA_ID'),ambiente,modelo)
-                sale['exportacao_wlg']=dict(ambiente=ambiente,modelo=modelo,serie=serie,numero=numero,payload=payload,status='EXPORTADO — NÃO TRANSMITIDO PELO SISTEMA')
+                sale['exportacao_wlg']=dict(ambiente=ambiente,modelo=modelo,serie=serie,numero=numero,payload=payload,status='RESERVADO PARA ENVIO DIRETO' if direct else 'EXPORTADO — NÃO TRANSMITIDO PELO SISTEMA')
+                if direct:
+                    sale['wlg']=dict(ambiente=ambiente,modelo=modelo,serie=serie,numero=numero,status='ENVIO RESERVADO — NÃO REPETIR',mensagem='Resultado pendente. Confira na WLG se houver interrupção.')
                 c.execute('UPDATE records SET data=? WHERE id=?',(json.dumps(sale,ensure_ascii=False),id))
                 config[fiscal_export.numbering_keys(ambiente,modelo)[1]]=str(numero+1) if numero<999999999 else ''
                 c.execute('UPDATE records SET data=? WHERE id=?',(json.dumps(config,ensure_ascii=False),row['id']))
+        if direct:
+            return transmit_reserved(kind,id,payload)
         return send_file(BytesIO(json.dumps(payload,ensure_ascii=False,indent=2).encode()),mimetype='application/json',as_attachment=True,download_name=f'WLG-{modelo}-{"PRODUCAO" if ambiente==1 else "HOMOLOGACAO"}-{id}.json')
     except wlg.FiscalError as e:return err(str(e))
     except (ValueError,KeyError,TypeError):return err('Confira os dados da venda e da numeração.')
 
-@app.post('/api/wlg/<int:id>/consultar')
-def wlg_consult(id):
-    if session['role']!='admin':return err('Acesso restrito',403)
+def save_wlg(kind,id,update):
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        sale=lookup(c,kind,id); f=sale['wlg']; f.update(update)
+        if 'status' in update and 'mensagem' not in update:f['mensagem']=''
+        if kind=='notas' and f.get('ambiente')==1 and fiscal_authorized(f):
+            sale.update(manual_status='concluida',status='NF-e autorizada pela WLG')
+        c.execute('UPDATE records SET data=? WHERE id=?',(json.dumps(sale,ensure_ascii=False),id))
+        return f
+
+def fiscal_authorized(f):
+    return str(f.get('cStat'))=='100' and bool(f.get('protocolo')) and bool(fiscal_key(f))
+
+def fiscal_key(f):
+    chave=str(f.get('chave',''))
+    if len(chave)!=44 or not chave.isascii() or not chave.isdigit():return ''
     try:
-        with db() as c: sale=lookup(c,'vendas',id)
+        if chave[20:22]!=str(f.get('modelo',65)).zfill(2) or int(chave[22:25])!=int(f.get('serie',-1)) or int(chave[25:34])!=int(f.get('numero',-1)):return ''
+    except (TypeError,ValueError):return ''
+    return chave
+
+def transmit_reserved(kind,id,payload):
+    # Reservation is committed before the POST. Never retry automatically, even after a timeout.
+    try:
+        r=wlg.request('/nfe','POST',payload)
+        update=wlg.operation_fields(r,require_id=True)
+        return jsonify(save_wlg(kind,id,update))
+    except (wlg.FiscalError,ValueError,TypeError,KeyError) as e:
+        msg=str(e) if isinstance(e,wlg.FiscalError) else 'Resposta não reconhecida da WLG.'
+        save_wlg(kind,id,dict(status='RESULTADO INCERTO — NÃO REENVIAR',mensagem=msg+' Consulte a WLG pela série e número reservados.'))
+        return err(msg+' Envio reservado. Não repita; confira na WLG.',502)
+
+@app.post('/api/wlg/<int:id>/consultar')
+@app.post('/api/wlg/<kind>/<int:id>/consultar')
+def wlg_consult(id,kind='vendas'):
+    if session['role']!='admin':return err('Acesso restrito',403)
+    if kind not in ('vendas','notas'):return err('Tipo inválido',404)
+    try:
+        with db() as c: sale=lookup(c,kind,id)
         f=sale.get('wlg',{}); op=f.get('operationId')
         import uuid
         uuid.UUID(op or '')
         r=wlg.request('/operacoes/'+op)
-        with db() as c:
-            c.execute('BEGIN IMMEDIATE'); sale=lookup(c,'vendas',id); f=sale['wlg']; f.update({k:r[k] for k in ('status','chave','protocolo','cStat','mensagem') if k in r}); c.execute('UPDATE records SET data=? WHERE id=?',(json.dumps(sale,ensure_ascii=False),id))
-        return jsonify(f)
+        return jsonify(save_wlg(kind,id,wlg.operation_fields(r)))
     except wlg.FiscalError as e:return err(str(e),502)
     except (ValueError,KeyError,TypeError):return err('Operação não encontrada; consulte o portal WLG.')
 
 @app.get('/api/wlg/<int:id>/<arquivo>')
-def wlg_download(id,arquivo):
+@app.get('/api/wlg/<kind>/<int:id>/<arquivo>')
+def wlg_download(id,arquivo,kind='vendas'):
     if session['role']!='admin':return err('Acesso restrito',403)
-    if arquivo not in ('danfe','xml'):return err('Arquivo inválido',404)
+    if kind not in ('vendas','notas') or arquivo not in ('danfe','xml'):return err('Arquivo inválido',404)
     try:
-        with db() as c: f=lookup(c,'vendas',id).get('wlg',{})
-        chave=str(f.get('chave',''))
-        if str(f.get('cStat'))!='100' or len(chave)!=44 or not chave.isdigit():return err('Aguardando autorização em homologação',409)
-        content=wlg.request('/nfe/'+chave+'/'+arquivo,binary=True)
+        with db() as c:
+            sale=lookup(c,kind,id); f=sale.get('wlg',{})
+        chave=fiscal_key(f)
+        if not fiscal_authorized(f):return err('Aguardando autorização fiscal confirmada',409)
+        # Validate the returned official XML against the reserved environment and document.
+        xml=wlg.request('/nfe/'+chave+'/xml',binary=True)
+        wlg.validate_xml(xml,chave,int(f.get('ambiente',2)),str(f.get('protocolo')))
+        content=xml if arquivo=='xml' else wlg.request('/nfe/'+chave+'/danfe',binary=True)
         if arquivo=='danfe' and not content.startswith(b'%PDF'):return err('WLG não retornou PDF',502)
-        if arquivo=='xml' and not content.lstrip().startswith(b'<'):return err('WLG não retornou XML',502)
-        return send_file(BytesIO(content),mimetype='application/pdf' if arquivo=='danfe' else 'application/xml',as_attachment=arquivo=='xml',download_name='homologacao-'+chave+('.pdf' if arquivo=='danfe' else '.xml'))
+        prefix='producao' if f.get('ambiente')==1 else 'homologacao'
+        return send_file(BytesIO(content),mimetype='application/pdf' if arquivo=='danfe' else 'application/xml',as_attachment=arquivo=='xml',download_name=prefix+'-'+chave+('.pdf' if arquivo=='danfe' else '.xml'))
     except wlg.FiscalError as e:return err(str(e),502)
-    except ValueError:return err('Venda não encontrada',404)
+    except (ValueError,TypeError):return err('Documento não encontrado ou inválido',404)
 
 @app.errorhandler(413)
 def too_big(e): return err('Arquivo excede 16 MB',413)
