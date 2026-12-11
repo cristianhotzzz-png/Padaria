@@ -2,6 +2,7 @@
 import csv,io,re,json
 import fiscal_prefill as f
 import wlg
+import fiscal_checks
 
 class ReviewError(ValueError):pass
 
@@ -36,6 +37,8 @@ def apply(c,text,preview=True):
             if any(d[k] not in ('04','06','07','08','09','99') for k in ('pis','cofins')):raise ReviewError('CST PIS/COFINS fora dos cenários suportados')
             if (d['cest'] and not re.fullmatch(r'[0-9]{7}',d['cest'])) or (d['csosn']=='500' and not d['cest']):raise ReviewError('CEST inválido ou ausente para ST')
             if d['gtin'] and d['gtin']!='SEM GTIN' and not wlg.gtin_valid(d['gtin']):raise ReviewError('GTIN inválido')
+            issue=fiscal_checks.cest_issue(d['ncm'],d['cest'])
+            if issue:raise ReviewError(issue)
             # User has explicitly attested to a review: software validates formats only.
             new=dict(p,**d);new.update(fiscal_confirmado='sim',revisao_fiscal='Conferência informada pelo administrador: '+evidence);new[f.MARKER]='1'
             updates.append((rid,new))

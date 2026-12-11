@@ -6,6 +6,7 @@ import wlg
 import fiscal_export
 import fiscal_prefill
 import fiscal_batch
+import fiscal_revision
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
@@ -53,10 +54,10 @@ def init_db():
         result=seed_catalog.initialize(c,os.getenv('CADASTROS_SEED_KEY',''),Path(__file__).with_name('cadastros_iniciais.enc'))
         if result: print('Cadastros iniciais:',result['inserted'],flush=True)
         was_pristine=seed_catalog.pristine(c)
-        changed=fiscal_prefill.apply(c)
+        changed=fiscal_revision.apply(c)
         if was_pristine and changed:
             c.execute('UPDATE seed_metadata SET pristine=? WHERE id=1',(seed_catalog.fingerprint(c),))
-        if changed: print('Rascunhos fiscais V8.9:',changed,flush=True)
+        if changed: print('Revisão fiscal V9.0 aplicada:',changed,flush=True)
 init_db()
 
 def err(msg, status=400): return jsonify(error=msg), status
@@ -110,7 +111,7 @@ def login():
 def logout(): session.clear(); return jsonify(ok=True)
 
 @app.get('/api/session')
-def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='8.9-revisao-fiscal',wlg_ambiente=os.getenv('WLG_AMBIENTE','2'))
+def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='9.0-revisao-contador',wlg_ambiente=os.getenv('WLG_AMBIENTE','2'))
 
 PAYMENTS={'Pix','Dinheiro','Cartão de crédito','Cartão de débito','A prazo'}
 
@@ -241,7 +242,7 @@ def restore():
             if not seed_catalog.pristine(c): return err('Restauração permitida apenas em banco vazio ou com cadastros iniciais intactos; nenhum dado foi alterado.',409)
             seed_catalog.clear_pristine(c)
         for r in rows: run(c,f'INSERT INTO {TABLE}(id,kind,data) VALUES(?,?,?)',(r['id'],r['kind'],json.dumps(r['data'],ensure_ascii=False)))
-        fiscal_prefill.apply(c)
+        fiscal_revision.apply(c)
     return jsonify(ok=True,count=len(rows))
 
 # Manual queue only: no external fiscal API or transmission.
@@ -288,7 +289,7 @@ def import_legacy():
         with db() as c:
             c.execute('BEGIN IMMEDIATE')
             result=legacy_import.apply(c,d.get('document'),preview=d['preview'])
-            if not d['preview']: fiscal_prefill.apply(c)
+            if not d['preview']: fiscal_revision.apply(c)
         return jsonify(result)
     except ValueError as e: return err(str(e))
     except sqlite3.Error: return err('Falha no banco; nenhuma importação parcial foi gravada.',503)
@@ -311,7 +312,7 @@ def wlg_emit(id):
 @app.get('/api/revisao-fiscal')
 def fiscal_review():
     if session['role']!='admin':return err('Acesso restrito',403)
-    return jsonify(fiscal_export.REVIEW)
+    return jsonify(fiscal_revision.review())
 
 @app.post('/api/revisao-fiscal/importar')
 def review_import():
@@ -325,6 +326,11 @@ def review_import():
             result=fiscal_batch.apply(c,d.get('csv'),d['preview'])
         return jsonify(result)
     except fiscal_batch.ReviewError as e:return err(str(e))
+
+@app.get('/api/revisao-fiscal/pendencias')
+def fiscal_pending_csv():
+    if session['role']!='admin':return err('Acesso restrito',403)
+    return send_file(Path(__file__).with_name('PENDENCIAS_IMPORTACAO.csv'),mimetype='text/csv',as_attachment=True,download_name='pendencias-importacao.csv')
 
 @app.get('/api/revisao-fiscal/csv')
 def fiscal_review_csv():

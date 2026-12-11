@@ -33,6 +33,8 @@ def cpf_valid(s):
     s=digits(s)
     if len(s)!=11 or len(set(s))==1:return False
     return all(((sum(int(s[j])*(n+1-j) for j in range(n))*10)%11)%10==int(s[n]) for n in (9,10))
+import fiscal_checks
+
 def gtin_valid(s):
     return (len(s) in (8,12,13,14) and s.isascii() and s.isdigit() and len(set(s))>1 and not s.startswith(('700000','000000','224440')) and (sum(int(c)*(3 if j%2==0 else 1) for j,c in enumerate(reversed(s[:-1])))+int(s[-1]))%10==0)
 def cnpj_valid(s):
@@ -94,6 +96,8 @@ def build(sale,config,serie,numero,empresa,ambiente=2,modelo=65):
         if len(digits(i.get('ncm')))!=8 or pair not in (('5101','102'),('5102','102'),('5405','500')) or str(i.get('origem')) not in tuple('012345678') or str(i.get('pis')) not in ('04','06','07','08','09','99') or str(i.get('cofins')) not in ('04','06','07','08','09','99'): raise FiscalError('Tributação fora dos cenários suportados: '+i['name'])
         if pair==('5405','500') and len(digits(i.get('cest')))!=7:raise FiscalError('Informe CEST validado para revenda com ST: '+i['name'])
         if i.get('cest') and len(digits(i['cest']))!=7:raise FiscalError('CEST inválido: '+i['name'])
+        issue=fiscal_checks.cest_issue(digits(i['ncm']),digits(i.get('cest')))
+        if issue:raise FiscalError(i['name']+': '+issue)
         gtin=i.get('gtin') or 'SEM GTIN'
         if gtin!='SEM GTIN' and not gtin_valid(str(gtin)): raise FiscalError('GTIN inválido ou interno: '+i['name']+'. Confira o GTIN oficial; mantenha o código interno separado.')
         unit=i.get('unidade')
