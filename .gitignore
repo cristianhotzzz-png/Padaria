@@ -1,0 +1,13 @@
+*.db
+*.db-*
+*.sqlite*
+*.pfx
+*.p12
+*.pem
+.env
+__pycache__/
+*backup*.json
+
+Chave_Cadastros_Padaria.txt
+Importacao*.json
+Backup*.json

@@ -4,6 +4,8 @@ import seed_catalog
 from pathlib import Path
 import wlg
 import fiscal_export
+import fiscal_prefill
+import fiscal_batch
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
@@ -50,6 +52,11 @@ def init_db():
         c.execute('BEGIN IMMEDIATE')
         result=seed_catalog.initialize(c,os.getenv('CADASTROS_SEED_KEY',''),Path(__file__).with_name('cadastros_iniciais.enc'))
         if result: print('Cadastros iniciais:',result['inserted'],flush=True)
+        was_pristine=seed_catalog.pristine(c)
+        changed=fiscal_prefill.apply(c)
+        if was_pristine and changed:
+            c.execute('UPDATE seed_metadata SET pristine=? WHERE id=1',(seed_catalog.fingerprint(c),))
+        if changed: print('Rascunhos fiscais V8.9:',changed,flush=True)
 init_db()
 
 def err(msg, status=400): return jsonify(error=msg), status
@@ -103,7 +110,7 @@ def login():
 def logout(): session.clear(); return jsonify(ok=True)
 
 @app.get('/api/session')
-def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='8.8-nfe-nfce',wlg_ambiente=os.getenv('WLG_AMBIENTE','2'))
+def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='8.9-revisao-fiscal',wlg_ambiente=os.getenv('WLG_AMBIENTE','2'))
 
 PAYMENTS={'Pix','Dinheiro','Cartão de crédito','Cartão de débito','A prazo'}
 
@@ -234,6 +241,7 @@ def restore():
             if not seed_catalog.pristine(c): return err('Restauração permitida apenas em banco vazio ou com cadastros iniciais intactos; nenhum dado foi alterado.',409)
             seed_catalog.clear_pristine(c)
         for r in rows: run(c,f'INSERT INTO {TABLE}(id,kind,data) VALUES(?,?,?)',(r['id'],r['kind'],json.dumps(r['data'],ensure_ascii=False)))
+        fiscal_prefill.apply(c)
     return jsonify(ok=True,count=len(rows))
 
 # Manual queue only: no external fiscal API or transmission.
@@ -280,6 +288,7 @@ def import_legacy():
         with db() as c:
             c.execute('BEGIN IMMEDIATE')
             result=legacy_import.apply(c,d.get('document'),preview=d['preview'])
+            if not d['preview']: fiscal_prefill.apply(c)
         return jsonify(result)
     except ValueError as e: return err(str(e))
     except sqlite3.Error: return err('Falha no banco; nenhuma importação parcial foi gravada.',503)
@@ -303,6 +312,19 @@ def wlg_emit(id):
 def fiscal_review():
     if session['role']!='admin':return err('Acesso restrito',403)
     return jsonify(fiscal_export.REVIEW)
+
+@app.post('/api/revisao-fiscal/importar')
+def review_import():
+    if session['role']!='admin':return err('Acesso restrito',403)
+    d=body() or {}
+    if type(d.get('preview')) is not bool:return err('Informe conferência ou importação.')
+    if not d['preview'] and d.get('confirmado') is not True:return err('Confirme a revisão efetiva pelo contador.')
+    try:
+        with db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            result=fiscal_batch.apply(c,d.get('csv'),d['preview'])
+        return jsonify(result)
+    except fiscal_batch.ReviewError as e:return err(str(e))
 
 @app.get('/api/revisao-fiscal/csv')
 def fiscal_review_csv():

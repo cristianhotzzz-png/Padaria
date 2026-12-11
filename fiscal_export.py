@@ -11,6 +11,9 @@ def company_defaults(config):
     # Fill missing public identity only; never infer tax attestations or fiscal numbering.
     for k,v in DEFAULTS.items():
         if not str(d.get(k,'')).strip() or (k=='nome' and str(d.get(k,'')).strip().casefold()=='padaria santo antonio'):d[k]=v
+    # CRT 1 is a suggested default from the registered Simples Nacional;
+    # the existing explicit accountant confirmation is still required.
+    if not str(d.get('crt','')).strip() and str(d.get('fiscal_confirmado','')).lower()!='sim':d['crt']='1'
     return d
 
 def numbering_keys(ambiente,modelo=65):
