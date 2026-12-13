@@ -36,3 +36,29 @@ class ManualFlow(unittest.TestCase):
         self.assertEqual(o.post('/api/vendas',json=payload).status_code,200)
         self.assertEqual(a.get('/api/backup').status_code,200)
         self.assertEqual(a.post(f'/api/fiscal/{n}/emitir',json={}).status_code,404)
+
+    def test_external_channel(self):
+        a=self.app.test_client()
+        o=self.app.test_client()
+        a.post('/login',json={'password':'admin-test-only-01234'})
+        o.post('/login',json={'password':'operator-test-only-01234'})
+        p=a.post('/api/produtos',json={'nome':'Teste','preco':'2.00'}).get_json()['id']
+        c=o.post('/api/clientes',json={'nome':'Cliente teste'}).get_json()['id']
+        payload={'items':[{'productId':p,'qty':1}],'clientId':c,'payment':'Pix','solicitar_nfce':True}
+        for kind,model in [('vendas','65'),('notas','55')]:
+            sale=o.post('/api/'+kind,json=payload).get_json()
+            if model=='65': self.assertTrue(sale['solicitar_nfce'])
+            path=kind+'/'+str(sale['id'])
+            url='/api/'+path+'/situacao'
+            self.assertEqual(o.post(url,json={'action':'portal'}).status_code,403)
+            self.assertEqual(a.post(url,json={'action':'portal'}).status_code,200)
+            self.assertEqual(a.post(url,json={'action':'portal'}).status_code,409)
+            self.assertEqual(a.post('/api/wlg/'+path+'/emitir',json={'confirmado':True}).status_code,409)
+            import fiscal_export
+            key='412612'+fiscal_export.DEFAULTS['doc']+model+'0020000001231'+'12345678'
+            dv=11-sum(int(d)*(2+i%8) for i,d in enumerate(key[::-1]))%11
+            result=dict(action='concluir',numero='123',serie='2',chave=key+str(dv if dv<10 else 0))
+            self.assertEqual(a.post(url,json=dict(result,numero='124')).status_code,400)
+            self.assertEqual(a.post(url,json=result).status_code,200)
+            self.assertEqual(a.post(url,json=result).status_code,409)
+            self.assertEqual(a.post('/api/wlg/'+path+'/emitir',json={'confirmado':True}).status_code,409)

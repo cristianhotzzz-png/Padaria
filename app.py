@@ -141,6 +141,7 @@ def records(kind):
             return jsonify(rows)
         d=body()
         if d is None: return err('Dados inválidos')
+        fiscal_requested = d.get('solicitar_nfce') is True
         d.pop('id',None)
         d.pop('legacy_source',None); d.pop('legacy_id',None)
         try:
@@ -166,7 +167,7 @@ def records(kind):
                 nome=str(d.get('consumidor_nome','')).strip(); cpf=wlg.digits(d.get('consumidor_cpf',''))
                 if len(nome)>120 or (cpf and not wlg.cpf_valid(cpf)): return err('Nome ou CPF do consumidor inválido')
                 d=dict(items=result,clientId=str(client),payment=d['payment'],total=str(total),date=datetime.now(timezone.utc).isoformat(),status='Pendente de emissão' if kind=='notas' else 'Registrada')
-                if kind=='vendas': d.update(consumidor_nome=nome,consumidor_cpf=cpf)
+                if kind=='vendas': d.update(consumidor_nome=nome,consumidor_cpf=cpf,solicitar_nfce=fiscal_requested)
                 if received is not None: d.update(recebido=str(received),troco=str(received-total))
                 if kind=='notas': d.update(observacao=obs.strip(),manual_status='pendente',solicitado_por=session['role'])
                 if client: d['cliente']=lookup(c,'clientes',client)
@@ -246,19 +247,27 @@ def restore():
     return jsonify(ok=True,count=len(rows))
 
 # Manual queue only: no external fiscal API or transmission.
-@app.post('/api/notas/<int:id>/situacao')
-def note_status(id):
+@app.post('/api/<kind>/<int:id>/situacao')
+def note_status(kind,id):
+    if kind not in ('notas','vendas'): return err('Tipo inválido',404)
+    model=55 if kind=='notas' else 65
     if session['role']!='admin': return err('Acesso restrito',403)
     d=body() or {}; action=d.get('action')
-    if action not in ('concluir','reabrir','cancelar'): return err('Operação inválida')
+    if action not in ('concluir','reabrir','cancelar','portal') or (model==65 and action in ('cancelar','reabrir')): return err('Operação inválida')
     with db() as c:
         c.execute('BEGIN IMMEDIATE')
-        r=run(c,f"SELECT data FROM {TABLE} WHERE kind='notas' AND id=?",(id,)).fetchone()
+        r=run(c,f"SELECT data FROM {TABLE} WHERE kind=? AND id=?",(kind,id)).fetchone()
         if not r: return err('Solicitação não encontrada',404)
         n=json.loads(r['data']); old=n.get('manual_status','pendente')
         if n.get('wlg'):return err('Nota vinculada à API WLG. Consulte o status fiscal antes de qualquer ação externa.',409)
         if action in ('cancelar','reabrir') and n.get('exportacao_wlg'):return err('Solicitação com JSON reservado: confira o documento na WLG antes de qualquer cancelamento.',409)
-        if action=='reabrir':
+        if n.get('portal_pendente') and action!='concluir':
+            return err('Emissão externa em andamento. Confira o portal antes de continuar.',409)
+        if action=='portal':
+            if old!='pendente' or n.get('exportacao_wlg'):
+                return err('Documento reservado ou encerrado.',409)
+            n.update(portal_pendente=True,status='Emissão externa em andamento')
+        elif action=='reabrir':
             if old!='cancelada': return err('Somente solicitações canceladas podem ser reabertas.',409)
             n.update(manual_status='pendente',status='Pendente de emissão')
         elif action=='cancelar':
@@ -267,17 +276,30 @@ def note_status(id):
         else:
             if old!='pendente': return err('Solicitação não está pendente.',409)
             numero=str(d.get('numero','')).strip(); serie=str(d.get('serie','')).strip(); chave=str(d.get('chave','')).strip()
-            if not numero.isascii() or not numero.isdigit() or not 1<=int(numero)<=999999999 or len(numero)>9 or not serie.isascii() or not serie.isdigit() or not 0<=int(serie)<=999 or len(serie)>3: return err('Informe número e série da NF-e emitida.')
+            if len(numero)>9 or len(serie)>3 or not numero.isascii() or not numero.isdigit() or not 1<=int(numero)<=999999999 or len(numero)>9 or not serie.isascii() or not serie.isdigit() or not 0<=int(serie)<=999 or len(serie)>3: return err('Informe número e série do documento emitido.')
             if chave and (len(chave)!=44 or not chave.isascii() or not chave.isdigit()): return err('A chave deve conter 44 dígitos.')
+            if (model==65 or n.get('portal_pendente')) and not chave:
+                return err('Informe a chave oficial de 44 dígitos.')
+            if chave:
+                dv=11-sum(int(digit)*(2+i%8) for i,digit in enumerate(reversed(chave[:43])))%11
+                if (not fiscal_key(dict(chave=chave,modelo=model,numero=numero,serie=serie))
+                    or int(chave[-1])!=(dv if dv<10 else 0)):
+                    return err('Confira modelo, série, número e dígito da chave.')
+                row=c.execute("SELECT data FROM records WHERE kind='config' ORDER BY id DESC LIMIT 1").fetchone()
+                doc=wlg.digits(fiscal_export.company_defaults(json.loads(row['data']) if row else {}).get('doc',''))
+                if chave[6:20]!=doc:return err('CNPJ da chave diferente do emitente.')
             reserved=n.get('exportacao_wlg') or {}
             if reserved and (reserved.get('ambiente')!=1 or str(reserved.get('numero'))!=str(int(numero)) or str(reserved.get('serie'))!=str(int(serie)) or not chave):return err('Confira o XML autorizado em produção e informe a mesma numeração reservada e chave oficial.',409)
             # Serialize completions to avoid recording one NF-e twice.
-            for other in run(c,f"SELECT id,data FROM {TABLE} WHERE kind='notas' AND id<>?",(id,)):
+            for other in run(c,f"SELECT id,data FROM {TABLE} WHERE kind=? AND id<>?",(kind,id)):
                 o=json.loads(other['data']); f=o.get('emissao_manual',{})
-                if o.get('manual_status')=='concluida' and ((f.get('numero')==str(int(numero)) and f.get('serie')==str(int(serie))) or (chave and f.get('chave')==chave)): return err('NF-e já registrada em outra solicitação.',409)
-            n.update(manual_status='concluida',status='Emissão informada',emissao_manual=dict(numero=str(int(numero)),serie=str(int(serie)),chave=chave,registrado_em=datetime.now(timezone.utc).isoformat()))
+                for prior in (o.get('wlg') or {},o.get('exportacao_wlg') or {}):
+                    if str(prior.get('ambiente'))=='1' and str(prior.get('serie'))==str(int(serie)) and str(prior.get('numero'))==str(int(numero)):
+                        return err('Número reservado em outro registro.',409)
+                if o.get('manual_status')=='concluida' and ((f.get('numero')==str(int(numero)) and f.get('serie')==str(int(serie))) or (chave and f.get('chave')==chave)): return err('Numeração já registrada em outra solicitação.',409)
+            n.update(portal_pendente=False,manual_status='concluida',status='Emissão informada',emissao_manual=dict(numero=str(int(numero)),serie=str(int(serie)),chave=chave,registrado_em=datetime.now(timezone.utc).isoformat()))
         n.setdefault('historico_manual',[]).append(dict(action=action,date=datetime.now(timezone.utc).isoformat(),role='admin'))
-        run(c,f"UPDATE {TABLE} SET data=? WHERE kind='notas' AND id=?",(json.dumps(n,ensure_ascii=False),id))
+        run(c,f"UPDATE {TABLE} SET data=? WHERE kind=? AND id=?",(json.dumps(n,ensure_ascii=False),kind,id))
     return jsonify(ok=True)
 
 
@@ -367,7 +389,7 @@ def export_wlg(id,kind='vendas',direct=False):
         with db() as c:
             c.execute('BEGIN IMMEDIATE')
             sale=lookup(c,kind,id)
-            if kind=='notas' and sale.get('manual_status')!='pendente':return err('Somente solicitações pendentes podem ser exportadas.',409)
+            if sale.get('portal_pendente') or sale.get('manual_status','pendente')!='pendente':return err('Somente solicitações pendentes podem ser exportadas.',409)
             if sale.get('wlg'):return err('Já há tentativa de emissão nesta venda. Consulte a WLG; não exporte para novo envio.',409)
             if sale.get('exportacao_wlg'):
                 if direct:return err('JSON já reservado anteriormente. Pode ter sido enviado externamente; não retransmita. Confira no portal WLG.',409)
@@ -382,7 +404,7 @@ def export_wlg(id,kind='vendas',direct=False):
                 if str(serie)!=str(d.get('serie')) or str(numero)!=str(d.get('numero')):return err('A numeração exibida mudou. Abra novamente a exportação e confira na WLG.',409)
                 for rec in c.execute("SELECT data FROM records WHERE kind=?",(kind,)):
                     other=json.loads(rec['data'])
-                    if modelo==55 and ambiente==1 and other.get('manual_status')=='concluida':
+                    if ambiente==1 and other.get('manual_status')=='concluida':
                         f=other.get('emissao_manual') or {}
                         if str(f.get('serie'))==str(serie) and str(f.get('numero'))==str(numero):return err('Numeração já registrada em NF-e manual. Confira a WLG.',409)
                     for f in (other.get('wlg') or {},other.get('exportacao_wlg') or {}):
