@@ -26,7 +26,7 @@ def numbering(config,ambiente=2,modelo=65):
     if ambiente not in (1,2):raise wlg.FiscalError('Ambiente inválido.')
     a,b=(str(config.get(k,'')) for k in numbering_keys(ambiente,modelo))
     if not re.fullmatch('[0-9]{1,3}',a) or not 1<=int(a)<=889:raise wlg.FiscalError('Configure uma série disponível no ambiente selecionado entre 1 e 889. Não use 900.')
-    if not re.fullmatch('[0-9]{1,9}',b) or not 1<=int(b)<=999999999:raise wlg.FiscalError('Configure o próximo número disponível na WLG.')
+    if not re.fullmatch('[0-9]{1,9}',b) or not 1<=int(b)<=999999999:raise wlg.FiscalError('Configure o próximo número disponível em homologação.')
     return int(a),int(b)
 
 def draft_xml(sale,config,id,kind):

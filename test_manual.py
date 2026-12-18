@@ -7,6 +7,10 @@ class ManualFlow(unittest.TestCase):
         cls.env={k:os.environ.get(k) for k in ('RENDER','DATABASE_URL','DB_PATH','ADMIN_PASSWORD','OPERATOR_PASSWORD','SECRET_KEY')}
         for k in ('RENDER','DATABASE_URL'): os.environ.pop(k,None)
         os.environ.update(DB_PATH=cls.tmp.name+'/test.db',ADMIN_PASSWORD='admin-test-only-01234',OPERATOR_PASSWORD='operator-test-only-01234',SECRET_KEY='a'*40)
+        import sqlite3
+        with sqlite3.connect(os.environ["DB_PATH"]) as c:
+            c.execute("CREATE TABLE seed_metadata (id INTEGER PRIMARY KEY, pristine TEXT NOT NULL)")
+            c.execute("INSERT INTO seed_metadata VALUES(1,?)",("",))
         from app import app
         cls.app=app; app.testing=True
     @classmethod

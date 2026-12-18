@@ -1,32 +1,7 @@
-"""WLG Fiscal API: explicit direct transmission or manual export in either environment."""
-import os,json,urllib.request,urllib.error,re,time,threading
+"""Validações e compatibilidade com registros antigos."""
+import re
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
-BASE='https://fiscal.wlgsistemas.com.br/api/v1'
-lock=threading.Lock(); token=None; expiry=0
 class FiscalError(Exception): pass
-
-def request(path,method='GET',payload=None,auth=True,binary=False):
-    headers={'Accept':'*/*' if binary else 'application/json'}
-    if auth: headers['Authorization']='Bearer '+get_token()
-    if payload is not None: headers['Content-Type']='application/json'
-    req=urllib.request.Request(BASE+path,data=None if payload is None else json.dumps(payload).encode(),headers=headers,method=method)
-    try:
-        with urllib.request.urlopen(req,timeout=25) as r:
-            raw=r.read(16*1024*1024+1)
-            if len(raw)>16*1024*1024: raise FiscalError('Resposta excede limite')
-            return raw if binary else json.loads(raw)
-    except urllib.error.HTTPError as e: raise FiscalError(f'WLG retornou HTTP {e.code}. Consulte o portal antes de repetir emissão.') from None
-    except (OSError,ValueError): raise FiscalError('Falha na comunicação WLG. Não repita o envio sem conferir o portal.') from None
-
-def get_token():
-    global token,expiry
-    with lock:
-        if token and time.monotonic()<expiry: return token
-        a,b=os.getenv('WLG_CLIENT_ID'),os.getenv('WLG_CLIENT_SECRET')
-        if not a or not b: raise FiscalError('Configure as credenciais WLG no Render.')
-        r=request('/auth/token','POST',{'clientId':a,'clientSecret':b},auth=False)
-        if not isinstance(r,dict) or not r.get('accessToken'): raise FiscalError('Token WLG ausente.')
-        token=r['accessToken']; expiry=time.monotonic()+max(0,int(r.get('expiresIn',3600))-60); return token
 
 def digits(s): return re.sub(r'[^0-9]','',str(s or ''))
 def cpf_valid(s):
