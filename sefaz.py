@@ -28,6 +28,70 @@ def sha(v):return b64(hashlib.sha1(v).digest())
 def required(k):
     if not os.getenv(k):raise Error('Configure '+k+' no servidor.')
     return os.environ[k]
+# Fontes de confiança exclusivas para o cliente HTTPS da SEFAZ.
+import certifi, zipfile, io, urllib.request, functools
+from cryptography import x509
+ITI='https://acraiz.icpbrasil.gov.br/credenciadas/CertificadosAC-ICP-Brasil/'
+
+def server_context():
+    ctx=ssl.create_default_context()
+    ctx.load_verify_locations(cafile=certifi.where())
+    if os.getenv('SEFAZ_CA_FILE'):
+        try:ctx.load_verify_locations(cafile=os.environ['SEFAZ_CA_FILE'])
+        except OSError:raise Error('Confira o arquivo de autoridades em SEFAZ_CA_FILE.') from None
+    # Intermediárias servem para construir a cadeia, sem dispensar a raiz.
+    ctx.verify_flags &= ~getattr(ssl,'VERIFY_X509_PARTIAL_CHAIN',0)
+    return ctx
+
+def iti_read(name,limit):
+    url=ITI+name
+    with urllib.request.urlopen(url,timeout=5,context=ssl.create_default_context(cafile=certifi.where())) as r:
+        if r.geturl()!=url:raise ValueError('endereço inesperado')
+        raw=r.read(limit+1)
+        if len(raw)>limit:raise ValueError('limite')
+        return raw
+
+@functools.lru_cache(maxsize=1)
+def iti_chain(day):
+    expected=iti_read('hashsha512.txt',8192).lower()
+    raw=iti_read('ACcompactado.zip',8000000)
+    if hashlib.sha512(raw).hexdigest().encode() not in re.findall(rb'[0-9a-f]{128}',expected):
+        raise ValueError('SHA-512 divergente')
+    pem=[];now=datetime.now(timezone.utc)
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        if sum(i.file_size for i in z.infolist())>32000000:raise ValueError('limite')
+        for i in z.infolist():
+            if i.is_dir() or i.file_size>65536:continue
+            data=z.read(i)
+            try:
+                ca=(x509.load_pem_x509_certificate(data) if b'-----BEGIN CERTIFICATE' in data else x509.load_der_x509_certificate(data))
+                if not ca.extensions.get_extension_for_class(x509.BasicConstraints).value.ca:continue
+                if not ca.not_valid_before_utc<=now<=ca.not_valid_after_utc:continue
+                if 'ICP-Brasil' not in ca.subject.rfc4514_string():continue
+                pem.append(ca.public_bytes(ser.Encoding.PEM))
+            except (x509.ExtensionNotFound,ValueError):continue
+    if not pem:raise ValueError('sem AC válida')
+    return b''.join(pem).decode('ascii')
+
+def connect_pr(ctx,host):
+    for attempt in range(2):
+        conn=http.client.HTTPSConnection(host,context=ctx,timeout=12)
+        try:
+            conn.connect()
+            return conn
+        except ssl.SSLCertVerificationError as exc:
+            conn.close()
+            msg=f'TLS SEFAZ-PR ({host}), código {exc.verify_code}: {exc.verify_message}.'
+            if attempt or exc.verify_code not in (2,19,20,21):
+                raise Error(msg+' Nenhum documento enviado nesta conexão.') from None
+            try:
+                ctx.load_verify_locations(cadata=iti_chain(datetime.now(timezone.utc).date()))
+            except Exception as problem:
+                raise Error(msg+' Cadeia do ITI indisponível ou inválida ('+type(problem).__name__+').') from None
+        except Exception:
+            conn.close()
+            raise
+
 def identity(cnpj):
     if not cnpj_valid(cnpj):raise Error('Confira o CNPJ do emitente.')
     p=os.getenv('SEFAZ_PFX_PATH')
@@ -38,7 +102,7 @@ def identity(cnpj):
         if not isinstance(k,rsa.RSAPrivateKey) or not c:raise ValueError()
         if not c.not_valid_before_utc<=datetime.now(timezone.utc)<=c.not_valid_after_utc:raise Error('A1 fora da validade.')
         if not any(re.search(r'(?<!\d)'+cnpj+r'(?!\d)',a.value) for a in c.subject.get_attributes_for_oid(NameOID.COMMON_NAME)):raise Error('CNPJ não confirmado no nome do titular do A1.')
-        ctx=ssl.create_default_context(cafile=os.getenv('SEFAZ_CA_FILE') or None)
+        ctx=server_context()
         with tempfile.TemporaryDirectory() as t:
             f=Path(t)/'cliente.pem'
             f.write_bytes(k.private_bytes(ser.Encoding.PEM,ser.PrivateFormat.PKCS8,ser.NoEncryption())+b''.join(i.public_bytes(ser.Encoding.PEM) for i in [c,*(chain or [])]))
@@ -128,7 +192,7 @@ def call(ctx,m,op,f=None):
         fields(msg,idLote=f['numero'],indSinc=1);msg.append(xml)
     ns=NS+'/wsdl/'+service
     envelope=f'<Envelope xmlns="http://www.w3.org/2003/05/soap-envelope"><Body><nfeDadosMsg xmlns="{ns}">'+E.tostring(msg,encoding='unicode')+'</nfeDadosMsg></Body></Envelope>'
-    conn=http.client.HTTPSConnection('homologacao.'+path+'.sefa.pr.gov.br',context=ctx,timeout=14)
+    conn=connect_pr(ctx,'homologacao.'+path+'.sefa.pr.gov.br')
     try:
         conn.request('POST','/'+path+'/'+service,envelope.encode(),{'Content-Type':f'application/soap+xml; charset=utf-8; action="{ns}/{method}"'})
         resp=conn.getresponse()
