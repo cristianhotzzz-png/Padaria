@@ -3,6 +3,7 @@ import json,re
 from pathlib import Path
 from xml.etree import ElementTree as ET
 import wlg
+import whatsapp
 
 DEFAULTS=dict(nome='MARILZA PIEKARZ KUHN',doc='24440319000104',ie='9071789940',endereco='Avenida Coronel Rogerio Borba, 1297 - Centro',cidade='Reserva',uf='PR',cep='84320000',codigo_municipio='4121703',logradouro='Avenida Coronel Rogerio Borba',numero='1297',bairro='Centro')
 REVIEW=json.loads(Path(__file__).with_name('revisao_produtos.json').read_text(encoding='utf-8'))
@@ -34,6 +35,7 @@ def draft_xml(sale,config,id,kind):
     def add(parent,tag,value):
         ET.SubElement(parent,tag).text=re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]','',str(value if value is not None else ''))
     add(root,'Aviso','Registro interno para conferência e digitação. Não é XML NF-e/NFC-e. Não importar como nota fiscal. A WLG recebe JSON na API.')
+    if whatsapp.is_test(sale):add(root,'Ambiente','HOMOLOGACAO — TESTE SEM VALOR FISCAL')
     add(root,'Registro',id);add(root,'Data',sale.get('date'))
     emp=ET.SubElement(root,'Empresa')
     for k,v in DEFAULTS.items():add(emp,k,config.get(k,v))

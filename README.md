@@ -1,3 +1,19 @@
+# Padaria Santo Antonio — V9.2 | Emissão direta e WhatsApp Web
+
+## Publicação e teste
+1. No site atual, baixe o backup JSON e guarde em local protegido. Não publique backups no GitHub.
+2. Extraia o ZIP e substitua os arquivos do repositório. Preserve ADMIN_PASSWORD, OPERATOR_PASSWORD (se utilizado), CADASTROS_SEED_KEY, WLG_CLIENT_ID, WLG_CLIENT_SECRET e WLG_EMPRESA_ID. Configure WLG_AMBIENTE=2 no Render antes de testar. Build: `pip install -r requirements.txt`; Start: `gunicorn --workers 1 --threads 4 --timeout 60 app:app`.
+3. Manual Deploy. Restaure o backup somente se o banco estiver vazio ou contiver os cadastros iniciais intactos; nunca sobrescreva um banco com vendas.
+4. Em Configurações, teste a conexão WLG e confirme dados fiscais, séries e próximos números de homologação dos modelos 55 e 65. Não reutilize numeração. A configuração e os produtos precisam estar conferidos pelo contador.
+5. NFC-e: no PDV, marque Registro de teste (homologação), use consumidor não identificado, itens fiscalmente validados e Dinheiro ou Pix. Finalize e, como administrador, clique Emitir NFC-e 65. NF-e 55: use cadastro fictício marcado como cliente_teste = sim, com dados de teste exigidos pela WLG; marque Registro de teste. Confirme a emissão, consulte a operação e baixe os arquivos oficiais quando autorizados. Testes não têm valor fiscal nem entram nos indicadores comerciais. Vendas reais não podem ser transmitidas em homologação; testes não podem ser convertidos em produção.
+6. Enviar para WhatsApp nos detalhes e histórico: digite DDD + número (ou +55). O WhatsApp Web abre uma conversa com resumo e total; confira e envie. Baixe DANFE/XML autorizados e anexe manualmente. Não há envio automático nem link público para documentos privados. O número é armazenado no registro e nos backups.
+7. Produção: apenas após homologação autorizada, credenciamento, CSC quando exigido, tributação e numeração conferidos. Alterar WLG_AMBIENTE=1 no Render; use registros reais separados. Não retransmita se o resultado for incerto; consulte a WLG. Guarde XML, protocolo, número e reservas fora do Render gratuito (SQLite pode ser apagado). Escopo fiscal inalterado: perfis suportados pela V9.1, vendas internas PR/consumidor final, Pix e dinheiro. Outros cenários exigem adaptação fiscal. Classificações dos produtos preservadas.
+
+## Verificações locais V9.2
+47 testes unitários aprovados; oito verificações de funções JavaScript e URL WhatsApp; sintaxe Python/JS. Flask indisponível e dependências não puderam ser instaladas, portanto as rotas completas não foram executadas. Nenhuma transmissão real, acesso à conta WLG ou deploy foi feito. ZIP baseado na V9.1 recuperada.
+
+## Histórico (instruções antigas, não substituem as acima)
+
 # Padaria Santo Antonio — V8.8 | NF-e e NFC-e para WLG
 
 ## V8.8 — exportação manual modelo 55

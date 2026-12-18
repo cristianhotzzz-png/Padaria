@@ -3,6 +3,7 @@ import legacy_import
 import seed_catalog
 from pathlib import Path
 import wlg
+import whatsapp
 import fiscal_export
 import fiscal_prefill
 import fiscal_batch
@@ -111,7 +112,7 @@ def login():
 def logout(): session.clear(); return jsonify(ok=True)
 
 @app.get('/api/session')
-def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='9.1-emissao-direta',wlg_ambiente=os.getenv('WLG_AMBIENTE','2'))
+def status(): return jsonify(role=session['role'],database='sqlite-persistent' if PERSISTENT else 'sqlite-render-temporary' if PRODUCTION else 'sqlite-local',version='9.2-fiscal-whatsapp',wlg_ambiente=os.getenv('WLG_AMBIENTE','2'))
 
 PAYMENTS={'Pix','Dinheiro','Cartão de crédito','Cartão de débito','A prazo'}
 
@@ -145,6 +146,11 @@ def records(kind):
         d.pop('legacy_source',None); d.pop('legacy_id',None)
         try:
             if kind in ('vendas','notas'):
+                is_test=d.get('homologacao',False)
+                if type(is_test) is not bool: return err('Indicador de homologação inválido')
+                if is_test and os.getenv('WLG_AMBIENTE','2')!='2': return err('Registros de teste somente em homologação.')
+                try: phone=whatsapp.normalize_number(d.get('whatsapp',''))
+                except ValueError as e: return err(str(e))
                 items=d['items']
                 obs=d.get('observacao','')
                 if not isinstance(obs,str) or len(obs)>1000: raise ValueError()
@@ -165,12 +171,16 @@ def records(kind):
                         return err('Valor recebido deve cobrir o total e ter até duas casas decimais.')
                 nome=str(d.get('consumidor_nome','')).strip(); cpf=wlg.digits(d.get('consumidor_cpf',''))
                 if len(nome)>120 or (cpf and not wlg.cpf_valid(cpf)): return err('Nome ou CPF do consumidor inválido')
-                d=dict(items=result,clientId=str(client),payment=d['payment'],total=str(total),date=datetime.now(timezone.utc).isoformat(),status='Pendente de emissão' if kind=='notas' else 'Registrada')
+                d=dict(items=result,clientId=str(client),payment=d['payment'],total=str(total),date=datetime.now(timezone.utc).isoformat(),status='Pendente de emissão' if kind=='notas' else 'Registrada',whatsapp=phone,homologacao=is_test)
                 if kind=='vendas': d.update(consumidor_nome=nome,consumidor_cpf=cpf)
                 if received is not None: d.update(recebido=str(received),troco=str(received-total))
                 if kind=='notas': d.update(observacao=obs.strip(),manual_status='pendente',solicitado_por=session['role'])
                 if client: d['cliente']=lookup(c,'clientes',client)
                 elif kind=='notas': raise ValueError()
+                if is_test:
+                    if kind=='notas' and str(d['cliente'].get('cliente_teste','')).lower()!='sim': return err('Escolha um cliente de teste fictício para homologação.')
+                    if kind=='vendas' and (client or nome or cpf): return err('NFC-e de teste: use consumidor não identificado.')
+                elif client and str(d['cliente'].get('cliente_teste','')).lower()=='sim': return err('Cliente de teste não pode ser usado em registro real.')
             else:
                 clean_fields(d)
                 if kind=='produtos': d['preco']=str(decimal(d['preco']).quantize(Decimal('.01'),rounding=ROUND_HALF_UP))
@@ -209,6 +219,19 @@ def edit(kind,id):
             r=run(c,f'UPDATE {TABLE} SET data=? WHERE kind=? AND id=?',(json.dumps(d,ensure_ascii=False),kind,id))
         if r.rowcount==0: return err('Cadastro não encontrado',404)
     return jsonify(ok=True)
+
+@app.post('/api/whatsapp/<kind>/<int:id>')
+def save_whatsapp(kind,id):
+    if kind not in ('vendas','notas'): return err('Registro inválido',404)
+    try: phone=whatsapp.normalize_number((body() or {}).get('whatsapp',''))
+    except ValueError as e: return err(str(e))
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        try: record=lookup(c,kind,id)
+        except (ValueError,TypeError): return err('Registro não encontrado',404)
+        record['whatsapp']=phone
+        c.execute('UPDATE records SET data=? WHERE kind=? AND id=?',(json.dumps(record,ensure_ascii=False),kind,id))
+    return jsonify(whatsapp=phone)
 
 @app.get('/api/backup')
 def backup():
@@ -257,6 +280,7 @@ def note_status(id):
         if not r: return err('Solicitação não encontrada',404)
         n=json.loads(r['data']); old=n.get('manual_status','pendente')
         if n.get('wlg'):return err('Nota vinculada à API WLG. Consulte o status fiscal antes de qualquer ação externa.',409)
+        if action=='concluir' and whatsapp.is_test(n): return err('Registro de teste não pode ser marcado como emissão real.',409)
         if action in ('cancelar','reabrir') and n.get('exportacao_wlg'):return err('Solicitação com JSON reservado: confira o documento na WLG antes de qualquer cancelamento.',409)
         if action=='reabrir':
             if old!='cancelada': return err('Somente solicitações canceladas podem ser reabertas.',409)
@@ -361,12 +385,15 @@ def export_wlg(id,kind='vendas',direct=False):
     raw_env=os.getenv('WLG_AMBIENTE','2')
     if raw_env not in ('1','2'):return err('WLG_AMBIENTE deve ser 1 (produção) ou 2 (homologação).',403)
     ambiente=int(raw_env); d=body() or {}
+    if str(d.get('ambiente',''))!=raw_env:return err('Ambiente fiscal mudou ou não foi confirmado. Atualize a página antes de emitir.',409)
     if d.get('confirmado') is not True:return err('Confira a numeração no ambiente correto da WLG.')
     if ambiente==1 and (d.get('producao_confirmada') is not True or d.get('venda_real') is not True or d.get('guarda_externa') is not True):return err('Produção: confirme credenciamento, CSC, tributação, venda real e guarda externa dos documentos e numeração.',403)
     try:
         with db() as c:
             c.execute('BEGIN IMMEDIATE')
             sale=lookup(c,kind,id)
+            try: whatsapp.check_environment(sale,ambiente)
+            except ValueError as e: return err(str(e),409)
             if kind=='notas' and sale.get('manual_status')!='pendente':return err('Somente solicitações pendentes podem ser exportadas.',409)
             if sale.get('wlg'):return err('Já há tentativa de emissão nesta venda. Consulte a WLG; não exporte para novo envio.',409)
             if sale.get('exportacao_wlg'):
